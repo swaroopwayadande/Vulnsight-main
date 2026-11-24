@@ -3,3 +3,6 @@ uvicorn>=0.30,<1
 pydantic>=2.9,<3
 sqlalchemy>=2.0,<3
 jinja2>=3.1,<4
+# Optional: headless browser crawling (install browsers separately after pip install)
+# After installing: playwright install chromium
+playwright>=1.47,<2

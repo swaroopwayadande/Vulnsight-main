@@ -92,10 +92,7 @@ def check_headers(headers: dict[str, str], *, https: bool) -> list[Finding]:
     xfo_value = observed.get("x-frame-options", "").lower()
     xfo_is_valid = xfo_value in {"deny", "sameorigin"}
     if not csp_has_ancestors and not xfo_is_valid:
-        evidence = (
-            f"X-Frame-Options observed: {xfo_value or 'absent'}; "
-            "CSP frame-ancestors absent."
-        )
+        evidence = f"X-Frame-Options observed: {xfo_value or 'absent'}; CSP frame-ancestors absent."
         findings.append(
             Finding(
                 id="header.framing",
@@ -103,8 +100,7 @@ def check_headers(headers: dict[str, str], *, https: bool) -> list[Finding]:
                 category="HTTP headers",
                 severity="Low",
                 rationale=(
-                    "Neither a valid X-Frame-Options value nor CSP frame-ancestors "
-                    "was observed."
+                    "Neither a valid X-Frame-Options value nor CSP frame-ancestors was observed."
                 ),
                 evidence=evidence,
                 impact="Framing restrictions can reduce clickjacking exposure where relevant.",

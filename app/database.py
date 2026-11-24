@@ -59,9 +59,13 @@ def list_scans(limit: int = 25) -> list[dict]:
     """Return the latest scan results, newest first."""
     with SessionLocal() as database:
         records = (
-            database.query(ScanRecord)
-            .order_by(ScanRecord.timestamp_utc.desc())
-            .limit(limit)
-            .all()
+            database.query(ScanRecord).order_by(ScanRecord.timestamp_utc.desc()).limit(limit).all()
         )
         return [json.loads(record.result_json) for record in records]
+
+
+def clear_scans() -> None:
+    """Remove all locally stored scan history."""
+    with SessionLocal() as database:
+        database.query(ScanRecord).delete()
+        database.commit()

@@ -5,18 +5,30 @@
     <meta name="viewport" content="width=device-width">
     <title>VulnSight assessment report</title>
     <style>
-      body { max-width: 960px; margin: 2rem auto; padding: 0 1rem; background: #101923; color: #e8f1f8; font: 16px/1.55 system-ui, sans-serif; }
-      header, article, section { margin: 1rem 0; padding: 1rem 1.3rem; border: 1px solid #29404f; border-radius: 10px; background: #182634; }
+      body { max-width: 960px; margin: 2rem auto; padding: 0 1rem; background: #f3f5f8; color: #152033; font: 16px/1.55 system-ui, sans-serif; }
+      header, article, section { margin: 1rem 0; padding: 1rem 1.3rem; border: 1px solid #e3e8ee; border-radius: 10px; background: #fff; }
       h1, h2, h3 { line-height: 1.25; }
-      small, .muted { color: #adc2d2; }
-      .severity { color: #70d9ef; font-weight: 700; }
-      @media print { body { max-width: none; background: white; color: #111; } header, article, section { background: white; border-color: #ccc; break-inside: avoid; } small, .muted { color: #444; } }
+      small, .muted { color: #5c6b7a; }
+      .severity { color: #155e8a; font-weight: 700; }
+      table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+      th { text-align: left; padding: 4px 8px 8px 0; color: #5c6b7a; font-size: .75rem; text-transform: uppercase; letter-spacing: .07em; }
+      td { padding: 5px 8px 5px 0; border-top: 1px solid #e3e8ee; vertical-align: top; }
+      code { background: #f4f7fa; border: 1px solid #e3e8ee; border-radius: 4px; padding: 1px 6px; font-size: .82rem; color: #155e8a; word-break: break-all; }
+      .badge { display: inline-block; font-size: .7rem; font-weight: 700; text-transform: uppercase; padding: 1px 7px; border-radius: 20px; color: #fff; }
+      .badge-high { background: #c85a12; }
+      .badge-medium { background: #b38600; }
+      .badge-low { background: #1a7aad; }
+      .badge-triggered { background: #c81e4a; }
+      .badge-nochange { background: #6b7c8d; }
+      .badge-skipped { background: #8a97a6; }
+      @media print { body { max-width: none; background: white; color: #111; } header, article, section { background: white; border-color: #ccc; break-inside: avoid; } small, .muted { color: #444; } code { background: #f0f0f0; color: #1a1a8c; border-color: #ccc; } td { border-top-color: #ddd; } }
     </style>
   </head>
   <body>
     <header>
       <h1>VulnSight assessment</h1>
       <p><strong>Target:</strong> {{ report.target }}</p>
+      <p><strong>Hostname:</strong> {{ report.hostname }}</p>
       <p><strong>Permitted scope:</strong> {{ report.permitted_scope }}</p>
       <p><strong>Scan ID:</strong> {{ report.scan_id }}</p>
       <p><strong>UTC timestamp:</strong> {{ report.timestamp_utc }}</p>
@@ -60,6 +72,53 @@
       </article>
       {% else %}<p>No findings were produced by the selected checks.</p>{% endfor %}
     </section>
+
+    {% if report.injection_points %}
+    <section aria-labelledby="injpts-title">
+      <h2 id="injpts-title">SQL Injection — Manual Testing Points</h2>
+      <p class="muted">These candidate injection points were detected on the page. Test them manually using a proxy or browser tools.</p>
+      <table>
+        <thead><tr><th>Risk</th><th>Parameter / Field</th><th>Source</th><th>Location</th><th>Method</th><th>Note</th></tr></thead>
+        <tbody>
+          {% for pt in report.injection_points %}
+          <tr>
+            <td><span class="badge badge-{{ pt.risk | lower }}">{{ pt.risk }}</span></td>
+            <td><code>{{ pt.name }}</code></td>
+            <td>{{ pt.source }}</td>
+            <td>{{ pt.location }}</td>
+            <td>{{ pt.method }}</td>
+            <td>{{ pt.note }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
+
+    {% if report.sqli_probe_results %}
+    <section aria-labelledby="probes-title">
+      <h2 id="probes-title">Active SQL Injection Probe Results</h2>
+      <p class="muted">Safe payloads were sent to URL GET parameters. "Triggered" means a new SQL error pattern appeared compared to the baseline response.</p>
+      <table>
+        <thead><tr><th>Result</th><th>Parameter</th><th>Payload</th><th>Detail</th></tr></thead>
+        <tbody>
+          {% for probe in report.sqli_probe_results %}
+          <tr>
+            <td>
+              {% if probe.status == 'triggered' %}<span class="badge badge-triggered">Triggered</span>
+              {% elif probe.status == 'no-change' %}<span class="badge badge-nochange">No change</span>
+              {% elif probe.status == 'skipped' %}<span class="badge badge-skipped">Skipped</span>
+              {% else %}<span class="badge badge-skipped">{{ probe.status }}</span>{% endif %}
+            </td>
+            <td><code>{{ probe.point.name if probe.point else "—" }}</code></td>
+            <td><code>{{ probe.payload }}</code></td>
+            <td>{{ probe.detail }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
 
     <section aria-labelledby="errors-title">
       <h2 id="errors-title">Errors and incomplete checks</h2>

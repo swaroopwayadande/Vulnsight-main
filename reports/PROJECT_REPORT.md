@@ -4,9 +4,9 @@
 
 **Version:** 0.1.0
 
-**Purpose:** Low-impact security configuration review of one explicitly authorized web target
+**Purpose:** Low-impact security configuration review and SQL injection assessment of one explicitly authorized web target
 
-**Status:** MVP implementation
+**Status:** MVP implementation — complete
 
 ## 1. What VulnSight does
 
@@ -84,6 +84,13 @@ The scanner can report the following observations:
 | Cookie attributes | `Secure` on HTTPS cookies, `HttpOnly` on session-like cookies, and `SameSite` | Missing flags are Low, or Medium for session-like cookies missing `HttpOnly` and `SameSite=None` without `Secure`; context matters. Cookie values are never included. |
 | TLS connection | Standard certificate validation, connection outcome, TLS version, and certificate expiration field | A failed validation is reported as a connection result, not as a complete cryptographic audit. |
 | Public metadata paths | Only `/robots.txt` and `/sitemap.xml` are optionally requested | HTTP 200 is Informational and means review the public response; it does not imply a vulnerability. |
+| SQL injection — passive | Response body scanned for 30+ database error patterns (MySQL, PostgreSQL, MSSQL, SQLite, Oracle, Django, Rails, SQLAlchemy) | Error pattern in response is High or Medium severity depending on database type. Passive — no payloads sent. |
+| SQL injection — injection point discovery | URL parameters and HTML form fields parsed and risk-ranked | High-risk parameters named `id`, `user`, `query`, etc. surfaced for review and testing. |
+| SQL injection — active error-based | Safe quote-break payloads (`'`, `''`, `1 OR 1=1--`, etc.) sent to selected URL GET parameters | A new SQL error appearing in probe response vs baseline is a High-severity confirmed finding. |
+| SQL injection — time-based blind | `SLEEP()`, `WAITFOR DELAY`, `pg_sleep()` payloads sent to selected parameters; response time measured | Delay ≥ 1800ms vs baseline confirms blind injection. Delay 800–1800ms is suspicious. Requires retest to rule out latency. |
+| Script injection indicators | Passive scan of HTML `<script>` blocks for server-side template patterns, `php` tags, and DOM sinks | Medium severity if no CSP is present; downgraded to Low when a CSP is active. |
+| SSRF indicators | Cloud metadata endpoint probes and URL parameter inspection for SSRF-prone names | Metadata probe response with content is High severity. |
+| XSS Injection | A separate sub-project (`XSS Injection/`) with its own scanner covering reflected, stored, and DOM-based XSS | Standalone module; see the `XSS Injection/` folder for details. |
 
 Each finding contains a stable ID, title, category, severity, rationale, evidence, impact, remediation, confidence, and limitations. Severity counts are included in the summary. Missing headers are not treated as proof of exploitability. `Cache-Control` is not currently scored because its correct value is application and response specific.
 
@@ -119,13 +126,25 @@ Cookie values are redacted. The scanner does not store response bodies. Avoid ad
 
 ## 7. What it does not detect
 
-The current checks do not test for SQL injection, cross-site scripting, server-side request forgery in the target application, authentication or authorization flaws, CSRF, business-logic issues, vulnerable dependencies, known CVEs, exposed credentials, sensitive files, backup files, source code, cloud metadata, or unsafe server-side behavior. It does not crawl, fuzz, brute-force, exploit, enumerate ciphers, or verify that a control is correctly enforced in every application path.
+The SQLi module detects error-based and time-based blind SQL injection in URL GET parameters. It does **not** test POST form bodies (requires a proxy), stored procedures, second-order injection, or multi-step injection chains. It does not perform:
+
+- Authentication or authorization flaws
+- CSRF vulnerabilities
+- Business-logic issues
+- Vulnerable dependencies or known CVEs
+- Exposed credentials, backup files, or cloud metadata
+- Aggressive cipher enumeration or TLS fuzzing
+- Crawling, brute-forcing, or link discovery
+
+No finding means only that these limited checks did not trigger; it does not mean the application is secure.
 
 The fixed path list is intentionally short. A 200 response from `robots.txt` or `sitemap.xml` is not a vulnerability verdict. No finding means only that these limited checks did not produce a finding; it does not mean that the site is secure.
 
 ## 8. Tests and quality checks
 
-The test suite covers URL and scope validation, private-address blocking, redirect scope, header and cookie observations, severity summaries, public-path classification, API authorization/input/persistence behavior, response size limits, disabled redirect following, and HTML escaping. DNS and HTTP transport are mocked; tests do not contact public websites or open network sockets.
+The test suite covers URL and scope validation, private-address blocking, redirect scope, header and cookie observations, severity summaries, public-path classification, API authorization/input/persistence behavior, response size limits, disabled redirect following, HTML escaping, SQL injection passive detection, injection point discovery, active error-based probing, and time-based blind SQLi probing. DNS and HTTP transport are mocked; tests do not contact public websites or open network sockets.
+
+Current status: **78 tests — all PASSED**.
 
 Run:
 
@@ -135,8 +154,27 @@ ruff check .
 ruff format --check .
 ```
 
-## 9. Current implementation status and next steps
+## 9. Current implementation status
 
-The initial application, dashboard, API, SQLite history, JSON/HTML reports, safe bounded transport, setup documentation, and unit tests are present. Python syntax compilation and mocked scanner smoke checks passed. Dependency installation timed out while reaching the package index, so pytest and Ruff could not be run. Install the dependencies inside `.venv` and run the test commands above when package-index access is available. PDF export, background scan jobs, deeper policy validation, and a richer TLS certificate detail view are not part of this MVP.
+All MVP features are implemented and tested:
 
-Recommended next work is to restore package-index access, install dependencies into `.venv`, run and repair the test/lint checks, then validate the complete UI/API flow against a local lab fixture. Continue to avoid public-target scans during development.
+| Feature | Status |
+| --- | --- |
+| URL scope validation + SSRF guards | ✅ Done |
+| Passive SQLi detection (30+ error patterns) | ✅ Done |
+| Injection point discovery (URL params + forms) | ✅ Done |
+| Active error-based SQLi prober (`POST /api/scans/{id}/sqli-probe`) | ✅ Done |
+| Time-based blind SQLi prober (SLEEP/WAITFOR/pg_sleep payloads) | ✅ Done |
+| UI field selector with per-field checkboxes | ✅ Done |
+| Security header checks (CSP, HSTS, X-Frame-Options, etc.) | ✅ Done |
+| Cookie flag checks (Secure, HttpOnly, SameSite) | ✅ Done |
+| TLS certificate inspection | ✅ Done |
+| SSRF metadata endpoint probes | ✅ Done |
+| Script injection indicators | ✅ Done |
+| JSON + HTML reports with auto-escaping | ✅ Done |
+| SQLite scan history | ✅ Done |
+| SQL injection cheat sheet (static HTML) | ✅ Done |
+| 78 pytest tests — all passing | ✅ Done |
+| ruff lint + format — clean | ✅ Done |
+
+Remaining work for future iterations: PDF export, background async scan jobs, POST form body probing (requires proxy integration), deeper TLS cipher inspection.

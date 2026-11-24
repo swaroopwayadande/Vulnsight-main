@@ -38,12 +38,29 @@ class SafeClient:
 
     def get(self, url: str) -> ScanResponse:
         """Make one bounded GET, validating and pinning the selected network address."""
+        return self._request("GET", url)
+
+    def post(self, url: str, *, data: dict[str, str] | None = None) -> ScanResponse:
+        """Make one bounded POST with optional URL-encoded form body."""
+        return self._request("POST", url, form_data=data)
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        form_data: dict[str, str] | None = None,
+    ) -> ScanResponse:
+        """Internal helper: make one bounded HTTP request with pinned DNS."""
+        from urllib.parse import urlencode as _urlencode
+
         target = validate_target(url, local_lab=self.local_lab)
         parts = urlsplit(target)
         host = parts.hostname
         port = parts.port or (443 if parts.scheme == "https" else 80)
         records = resolve_addresses(host, port, local_lab=self.local_lab)
         family, socktype, proto, _canonname, sockaddr = records[0]
+
         class PinnedHTTPConnection(http.client.HTTPConnection):
             def connect(self):
                 sock = socket.socket(family, socktype, proto)
@@ -59,7 +76,7 @@ class SafeClient:
                 self.sock = self._context.wrap_socket(sock, server_hostname=host)
 
         connection_type = PinnedHTTPSConnection if parts.scheme == "https" else PinnedHTTPConnection
-        kwargs = {"timeout": self.timeout}
+        kwargs: dict = {"timeout": self.timeout}
         if parts.scheme == "https":
             kwargs["context"] = ssl.create_default_context()
         connection = connection_type(host, port, **kwargs)
@@ -69,15 +86,27 @@ class SafeClient:
         request_target = parts.path or "/"
         if parts.query:
             request_target += "?" + parts.query
+
+        # Build request body and headers
+        body_bytes: bytes | None = None
+        extra_headers: dict[str, str] = {}
+        if form_data is not None:
+            body_str = _urlencode(form_data)
+            body_bytes = body_str.encode("utf-8")
+            extra_headers["Content-Type"] = "application/x-www-form-urlencoded"
+            extra_headers["Content-Length"] = str(len(body_bytes))
+
         try:
             connection.request(
-                "GET",
+                method,
                 request_target,
+                body=body_bytes,
                 headers={
                     "Host": host_header,
                     "User-Agent": "VulnSight/0.1 (authorized assessment)",
                     "Accept-Encoding": "identity",
                     "Connection": "close",
+                    **extra_headers,
                 },
             )
             response = connection.getresponse()

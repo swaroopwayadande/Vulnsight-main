@@ -1,1 +1,127 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VulnSight — Security assessment</title><link rel="stylesheet" href="/static/style.css"></head><body><main><header class="top"><div><p class="eyebrow">VULNSIGHT · AUTHORIZED ASSESSMENT</p><h1>Web security, in focus.</h1><p class="muted">A low-impact review of security configuration and public metadata.</p></div><span class="local">LOCAL TOOL</span></header><section class="panel"><h2>Start an assessment</h2><p class="muted">Assess one exact URL at a time. You are responsible for authorization.</p><form id="scan-form"><label for="url">Target URL</label><input id="url" name="url" type="url" placeholder="https://example.com" required maxlength="2048"><div class="options"><label class="check"><input id="authorized" type="checkbox" required> I own this system or have permission to assess it.</label><label class="check"><input id="local-lab" type="checkbox"> Local lab mode (loopback only)</label><label class="check"><input id="paths" type="checkbox" checked> Check robots.txt and sitemap.xml</label></div><p id="scope" class="scope" aria-live="polite">Enter a URL to review its hostname and scope.</p><button id="submit" type="submit">Run assessment</button><p id="status" role="status" aria-live="polite"></p></form></section><section id="result" hidden></section><section class="panel"><h2>Recent assessments</h2><div id="history">{% for item in history %}<a class="history" href="#" data-id="{{ item.scan_id }}"><span>{{ item.hostname }}</span><small>{{ item.timestamp_utc }}</small></a>{% else %}<p class="muted">No assessments yet. Completed scans are stored in the local project database.</p>{% endfor %}</div></section><footer>VulnSight provides a limited automated assessment. Severity is an estimate; validate findings manually.</footer></main><script src="/static/app.js" defer></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VulnSight — Web Security Assessment</title>
+  <meta name="description" content="Local, low-impact web application security assessment toolkit for authorized targets.">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="appbar">
+    <div class="appbar-inner">
+      <div class="brand">
+        <span class="brand-name">VulnSight</span>
+        <span class="brand-divider" aria-hidden="true"></span>
+        <span class="brand-product">Web security assessment</span>
+      </div>
+      <span class="local-badge">Local</span>
+    </div>
+  </header>
+
+<main>
+  <div class="workspace">
+    <section class="panel" id="scan-panel">
+      <div class="panel-kicker">Target</div>
+      <h2>New assessment</h2>
+      <p class="muted">One URL per run. Confirm authorization before scanning.</p>
+
+      <form id="scan-form" novalidate>
+        <label for="url">URL</label>
+        <div class="input-row">
+          <input
+            id="url"
+            name="url"
+            type="url"
+            placeholder="https://example.com"
+            required
+            maxlength="2048"
+            autocomplete="off"
+            spellcheck="false"
+          >
+        </div>
+
+        <div class="options">
+          <label class="check">
+            <input id="authorized" type="checkbox" required>
+            I own this system or have explicit permission to assess it.
+          </label>
+          <label class="check">
+            <input id="local-lab" type="checkbox">
+            Local lab mode (loopback only)
+          </label>
+          <label class="check">
+            <input id="paths" type="checkbox" checked>
+            Check robots.txt and sitemap.xml
+          </label>
+          <label class="check" title="Sends safe quote-break payloads to URL parameters and reports SQL errors triggered. Does NOT send POST bodies, execute destructive payloads, or follow redirects.">
+            <input id="active-sqli" type="checkbox">
+            Active SQL injection probe
+            <span class="option-tag">GET · safe payloads</span>
+          </label>
+          <label class="check" title="Renders the page with a headless Chromium browser (Playwright) so JavaScript-injected forms and fields are captured. Requires 'playwright install chromium'.">
+            <input id="use-browser" type="checkbox">
+            Use headless browser for field discovery
+            <span class="option-tag">JS · Playwright</span>
+          </label>
+        </div>
+
+        <p id="scope" class="scope" aria-live="polite">Enter a URL to review hostname and scope.</p>
+
+        <div class="scan-actions">
+          <button id="submit" type="submit">
+            <span id="btn-label">Run assessment</span>
+            <span id="btn-spinner" class="spinner" hidden aria-hidden="true"></span>
+          </button>
+          <button id="crawl-btn" type="button" class="btn-outline" title="Discover fields using headless browser without running a scan. Requires Playwright.">
+            <span id="crawl-label">🔍 Discover Fields</span>
+            <span id="crawl-spinner" class="spinner" hidden aria-hidden="true"></span>
+          </button>
+        </div>
+        <p id="status" class="status-msg" role="status" aria-live="polite"></p>
+      </form>
+
+      <!-- Crawl-only results panel: shown when "Discover Fields" is used -->
+      <div id="crawl-result-panel" hidden>
+        <div class="crawl-result-header">
+          <span class="panel-kicker">Field Discovery</span>
+          <h3 id="crawl-result-title">Discovered Fields</h3>
+          <p id="crawl-result-meta" class="muted"></p>
+        </div>
+        <div id="crawl-result-body"></div>
+      </div>
+    </section>
+
+    <section class="panel" id="history-panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-kicker">History</div>
+          <h2>Recent assessments</h2>
+        </div>
+        <button type="button" class="btn-ghost" id="clear-history">Clear</button>
+      </div>
+      <div id="history">
+        {% for item in history %}
+          <a class="history-item" href="#" data-id="{{ item.scan_id }}">
+            <div class="history-host">
+              <span class="host-icon" aria-hidden="true"></span>
+              <span>{{ item.hostname }}</span>
+            </div>
+            <small>{{ item.timestamp_utc }}</small>
+          </a>
+        {% else %}
+          <p class="muted empty-state">No stored assessments.</p>
+        {% endfor %}
+      </div>
+    </section>
+  </div>
+
+  <section id="result" hidden aria-live="polite"></section>
+
+  <footer>
+    Limited automated assessment. Severity is an estimate — validate findings manually. Authorized use only.
+  </footer>
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

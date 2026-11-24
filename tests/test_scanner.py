@@ -4,6 +4,7 @@ import ssl
 
 import pytest
 
+from app.scanner import tls_checks
 from app.scanner.cookies import check_cookies
 from app.scanner.exposed_paths import classify_path_response
 from app.scanner.findings import Finding, severity_summary
@@ -11,7 +12,6 @@ from app.scanner.headers import check_headers
 from app.scanner.http_client import SafeClient
 from app.scanner.target_validation import TargetError, validate_redirect, validate_target
 from app.scanner.tls_checks import inspect_tls
-from app.scanner import tls_checks
 
 
 def test_rejects_bad_scheme_and_embedded_credentials():
@@ -47,9 +47,7 @@ def test_redirect_must_stay_on_same_host(monkeypatch):
 
 
 def test_hostname_with_private_dns_answer_is_rejected(monkeypatch):
-    private_answer = [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.2", 80))
-    ]
+    private_answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.2", 80))]
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: private_answer)
     with pytest.raises(TargetError):
         validate_target("http://private.test")
@@ -104,19 +102,13 @@ def test_http_response_is_size_limited_and_redirect_not_followed(monkeypatch):
         client.get("http://127.0.0.1:8080/large")
     assert fake_socket.address[0] == "127.0.0.1"
 
-    redirect_response = (
-        b"HTTP/1.1 302 Found\r\n"
-        b"Location: /elsewhere\r\n"
-        b"Content-Length: 0\r\n\r\n"
-    )
+    redirect_response = b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n"
     redirect_socket = FakeSocket(redirect_response)
     monkeypatch.setattr(
         "app.scanner.http_client.socket.socket",
         lambda *_args: redirect_socket,
     )
-    response = SafeClient(local_lab=True, timeout=1).get(
-        "http://127.0.0.1:8080/redirect"
-    )
+    response = SafeClient(local_lab=True, timeout=1).get("http://127.0.0.1:8080/redirect")
     assert response.is_redirect
     assert response.status_code == 302
     assert len(redirect_socket.sent) == 1
@@ -124,8 +116,10 @@ def test_http_response_is_size_limited_and_redirect_not_followed(monkeypatch):
 
 def test_http_transport_applies_timeout(monkeypatch):
     fake_socket = FakeSocket(b"")
+
     def timeout_on_connect(_address):
         raise TimeoutError("connection timed out")
+
     fake_socket.connect = timeout_on_connect
     monkeypatch.setattr(
         "app.scanner.http_client.socket.socket",
@@ -140,7 +134,7 @@ def test_tls_success_uses_hostname_and_reports_certificate(monkeypatch):
     raw_socket = FakeSocket(b"")
     tls_socket = FakeSocket(b"")
     tls_socket.getpeercert = lambda: {
-        "subject": ((('commonName', 'example.test'),),),
+        "subject": ((("commonName", "example.test"),),),
         "notAfter": "Dec 31 23:59:59 2030 GMT",
     }
     tls_socket.version = lambda: "TLSv1.3"
@@ -150,9 +144,7 @@ def test_tls_success_uses_hostname_and_reports_certificate(monkeypatch):
             assert server_hostname == "example.test"
             return tls_socket
 
-    public_answer = [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
-    ]
+    public_answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
     monkeypatch.setattr(
         tls_checks,
         "resolve_addresses",
@@ -175,9 +167,7 @@ def test_tls_hostname_mismatch_is_reported(monkeypatch):
         def wrap_socket(self, _raw, *, server_hostname):
             raise error
 
-    public_answer = [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
-    ]
+    public_answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
     monkeypatch.setattr(
         tls_checks,
         "resolve_addresses",
@@ -220,9 +210,7 @@ def test_cookie_values_are_redacted():
 
 def test_samesite_none_requires_secure():
     findings = check_cookies(["auth=hidden; SameSite=None"], https=False)
-    assert any(
-        "SameSite=None without Secure" in finding.evidence for finding in findings
-    )
+    assert any("SameSite=None without Secure" in finding.evidence for finding in findings)
     assert all("hidden" not in finding.evidence for finding in findings)
 
 

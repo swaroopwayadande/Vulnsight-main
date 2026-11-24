@@ -2,21 +2,25 @@
 
 **See vulnerabilities. Understand risk. Secure applications.**
 
-VulnSight is a local, low-impact web application security assessment toolkit for systems you own or are explicitly authorized to assess. It reviews HTTP security headers and cookie attributes, checks a certificate-validated TLS connection, and optionally requests only `robots.txt` and `sitemap.xml`. It is not a penetration test, vulnerability scanner for networks, or proof of OWASP compliance.
+VulnSight is a local, low-impact web application security assessment toolkit for systems you own or are explicitly authorized to assess. It reviews HTTP security headers and cookie attributes, checks a certificate-validated TLS connection, performs passive and active SQL injection detection, checks SSRF exposure indicators, and optionally requests only `robots.txt` and `sitemap.xml`. It is not a penetration test, vulnerability scanner for networks, or proof of OWASP compliance.
 
 The project is distributed under the MIT License; see [LICENSE](LICENSE).
 
 ## Features and limits
 
 - One HTTP or HTTPS URL per scan, explicit authorization confirmation, exact-host scope display, and public-address checks by default.
+- **Passive SQL injection detection**: 30+ database error patterns (MySQL, PostgreSQL, MSSQL, SQLite, Oracle, Django, Rails, SQLAlchemy) matched in response bodies.
+- **Injection point discovery**: URL parameters and HTML form fields parsed and risk-ranked for manual or automated testing.
+- **Active error-based SQLi probing**: select URL parameters in the UI, click "Test Selected Fields" — safe quote-break payloads sent and SQL errors compared against baseline.
+- **Time-based blind SQLi probing**: toggle on "⏱ Time-based blind" to send `SLEEP()`, `WAITFOR DELAY`, and `pg_sleep()` payloads and measure response timing for blind injection detection.
 - Loopback targets require the explicit Local lab mode. It does not grant permission to test a LAN or other hosts.
 - Redirects are not followed. DNS names resolving to non-public addresses are blocked outside local-lab mode, and sockets are pinned to an approved address.
 - HTTP response bodies are capped at 64 KiB and never stored. Cookies are reported by name and missing attributes; values are redacted.
-- A maximum of three small HTTP requests is made per scan (main URL plus two fixed metadata paths). Path checks are optional. Requests use a five-second timeout.
+- A maximum of five HTTP requests is made per scan (main URL, SSRF probes, and two fixed metadata paths). Path checks are optional. Requests use a five-second timeout.
 - Results are stored in `data/vulnsight.db` and can be downloaded as JSON or viewed as escaped HTML.
 - Severity is an estimate. Context-dependent controls may not apply to every application, and all findings need human review.
 
-The scanner does not follow links, crawl, brute-force, test credentials, exploit vulnerabilities, or scan hosts automatically. TLS checking uses normal certificate verification and does not enumerate ciphers. This is intended for local use only; do not expose the API to the public internet.
+The scanner does not follow links, crawl, brute-force, test credentials, exploit vulnerabilities, or scan hosts automatically. TLS checking uses normal certificate verification and does not enumerate ciphers. Active SQLi probing sends only safe read-only payloads to URL GET parameters; POST bodies are not modified. This is intended for local use only; do not expose the API to the public internet.
 
 ## Architecture
 
@@ -92,6 +96,8 @@ Reports contain the target origin and hostname, checks, evidence, severity, reme
 
 Tests use unit inputs, mocked DNS and HTTP transport, and synthetic report content; they do not contact public websites or open network sockets.
 
+Current status: **78 tests — all PASSED**.
+
 ```bash
 python -m pytest
 ruff check .
@@ -116,8 +122,9 @@ Example synthetic finding: a response without `X-Content-Type-Options` may recei
 
 ## Roadmap
 
+- POST form body SQLi probing (requires proxy integration).
+- Bounded asynchronous scan jobs and progress reporting.
+- PDF export after stable HTML/JSON report workflows.
 - Expand local TLS fixture coverage and transport error diagnostics.
-- Add robust isolated test fixtures for TLS and API flows.
-- Add bounded asynchronous jobs and progress reporting.
-- Add context-aware policies and optional, carefully scoped HTTPS counterpart checks.
-- Consider PDF output only after stable HTML and JSON report workflows.
+- Context-aware policies and optional HTTPS counterpart checks.
+- Deeper TLS cipher enumeration (opt-in, explicit).

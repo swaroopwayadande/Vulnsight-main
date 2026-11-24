@@ -14,9 +14,7 @@ def check_cookies(set_cookie_headers: list[str], *, https: bool) -> list[Finding
             key, separator, value = piece.partition("=")
             attributes[key.lower()] = value.strip() if separator else None
 
-        session_like = any(
-            marker in name.lower() for marker in ("session", "auth", "token", "sid")
-        )
+        session_like = any(marker in name.lower() for marker in ("session", "auth", "token", "sid"))
         missing: list[tuple[str, str]] = []
         if https and "secure" not in attributes:
             missing.append(("Secure", "Low"))
@@ -43,8 +41,7 @@ def check_cookies(set_cookie_headers: list[str], *, https: bool) -> list[Finding
                     ),
                     evidence=f"Cookie name: {name}; value redacted; issue: {flag}.",
                     impact=(
-                        "Cookie protections depend on the cookie's purpose and "
-                        "application context."
+                        "Cookie protections depend on the cookie's purpose and application context."
                     ),
                     remediation=(
                         f"Review whether {flag} is appropriate and configure it "

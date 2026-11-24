@@ -1,0 +1,201 @@
+<!doctype html>
+<!--
+  VulnSight Acceptance-Test Target
+  =================================
+  Purpose : Prove that two HTML forms with the SAME input name ("username")
+            receive DIFFERENT field_ids (F-IDs) from VulnSight's field
+            discovery engine, so the user can target one without touching
+            the other.
+
+  Forms
+  -----
+    Form A — GET /search
+      F001  q        (search box — unique name)
+      F002  username (search form's username — SAME name as Form B's username)
+
+    Form B — POST /login
+      F003  username  (login form — SAME name as Form A's F002)
+      F004  password  (login form — unique name)
+
+  URL parameters (from ?id=1&search=foo)
+  ---------------------------------------
+  These are discovered separately by VulnSight from the query string.
+
+  Intentional vulnerabilities (for testing detection, not exploitation)
+  ----------------------------------------------------------------------
+  - Inline event handlers (onclick=) without a CSP → triggers
+      vuln.script-injection-inline-handlers (Low / Medium)
+  - eval() inside a <script> block → triggers vuln.script-injection-sinks
+  - javascript: href → triggers vuln.script-injection-js-protocol
+  - Redirect / URL parameters → triggers vuln.ssrf-url-params
+  - SQL-like error message in body → triggers vuln.sql-error-in-response
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VulnSight Test Target — Intentionally Vulnerable</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 1rem; color: #1a1a2e; }
+    h1   { color: #c0392b; }
+    h2   { margin-top: 2rem; border-bottom: 2px solid #eee; padding-bottom: .3rem; }
+    form { background: #f9f9fb; border: 1px solid #ddd; padding: 1.2rem; border-radius: 6px; margin-top: .8rem; }
+    label { display: block; margin-bottom: .4rem; font-weight: 600; }
+    input { width: 100%; padding: .5rem; margin-bottom: .8rem; border: 1px solid #bbb; border-radius: 4px; box-sizing: border-box; }
+    button { background: #2980b9; color: #fff; border: none; padding: .6rem 1.4rem; border-radius: 4px; cursor: pointer; }
+    .warn { background: #fff3cd; border: 1px solid #ffc107; padding: .8rem 1rem; border-radius: 4px; margin-bottom: 1rem; }
+    .meta { font-size: .85rem; color: #666; }
+    .section { margin-top: 2rem; }
+    pre  { background: #f5f5f5; border: 1px solid #ddd; padding: 1rem; border-radius: 4px; overflow-x: auto; font-size: .85rem; }
+  </style>
+</head>
+<body>
+
+<div class="warn">
+  ⚠️ <strong>VulnSight Acceptance Test Target</strong> — intentionally
+  vulnerable page for local testing only. <em>Do not deploy publicly.</em>
+</div>
+
+<h1>VulnSight Test Target</h1>
+<p class="meta">
+  Served by <code>local_test_server.py</code> on
+  <code>http://127.0.0.1:8080/?id=1&amp;search=foo&amp;redirect=/home</code>.
+  Scan this URL with VulnSight to verify unique field IDs are assigned.
+</p>
+
+<!-- ======================================================
+     FORM A — GET /search
+     Expected field IDs (order of HTML appearance + URL params):
+       URL param  id       → F001
+       URL param  search   → F002
+       URL param  redirect → F003
+       Form A     q        → F004
+       Form A     username → F005
+     ====================================================== -->
+<div class="section">
+  <h2>Form A — Search (GET)</h2>
+  <p class="meta">action="/search" method="GET" id="search-form"</p>
+  <form id="search-form" action="/search" method="GET">
+    <label for="q-field">Search query</label>
+    <input id="q-field" name="q" type="search" placeholder="Enter search term">
+
+    <label for="username-a">Username <span class="meta">(Form A)</span></label>
+    <input id="username-a" name="username" type="text" placeholder="Search by username">
+
+    <button type="submit">Search</button>
+  </form>
+</div>
+
+<!-- ======================================================
+     FORM B — POST /login
+     Expected field IDs (continuing counter):
+       Form B     username → F006  (SAME param name as Form A's F005!)
+       Form B     password → F007
+     ====================================================== -->
+<div class="section">
+  <h2>Form B — Login (POST)</h2>
+  <p class="meta">action="/login" method="POST" id="login-form"</p>
+  <form id="login-form" action="/login" method="POST">
+    <label for="username-b">Username <span class="meta">(Form B — same name, different form!)</span></label>
+    <input id="username-b" name="username" type="text" placeholder="Login username">
+
+    <label for="password-field">Password</label>
+    <input id="password-field" name="password" type="password" placeholder="Password">
+
+    <button type="submit">Log In</button>
+  </form>
+</div>
+
+<!-- ======================================================
+     FORM C — URL redirect (SSRF indicator bait)
+     ====================================================== -->
+<div class="section">
+  <h2>Form C — Redirect (SSRF URL param bait)</h2>
+  <p class="meta">action="/redirect" method="GET" — has a "next" and "url" parameter</p>
+  <form id="redirect-form" action="/redirect" method="GET">
+    <label for="next-field">Redirect destination</label>
+    <input id="next-field" name="next" type="url" placeholder="https://example.com" value="/dashboard">
+
+    <label for="url-field">External URL</label>
+    <input id="url-field" name="url" type="url" placeholder="https://...">
+
+    <button type="submit">Go</button>
+  </form>
+</div>
+
+<!-- ======================================================
+     Intentional script injection bait (passive indicators)
+     ====================================================== -->
+<div class="section">
+  <h2>Script Injection Indicators</h2>
+  <p class="meta">These patterns are passively detected by VulnSight (no exploitation).</p>
+
+  <!-- inline event handler — vuln.script-injection-inline-handlers -->
+  <button onclick="doSomething()">Click me (inline onclick)</button>
+
+  <!-- javascript: href — vuln.script-injection-js-protocol -->
+  <p><a href="javascript:alert('xss')">Dangerous link (javascript: href)</a></p>
+</div>
+
+<!-- eval() sink — vuln.script-injection-sinks -->
+<script>
+  // Intentional eval() usage for VulnSight detection testing
+  var userInput = location.search;
+  eval(userInput);  // DO NOT USE IN PRODUCTION
+
+  // document.write() sink
+  document.write('<p class="meta">Page rendered at: ' + new Date() + '</p>');
+</script>
+
+<!-- ======================================================
+     Simulated SQL error in body — vuln.sql-error-in-response
+     ====================================================== -->
+<div class="section">
+  <h2>SQL Error Simulation</h2>
+  <pre>
+You have an error in your SQL syntax; check the manual that corresponds
+to your MySQL server version for the right syntax to use near
+''' at line 1
+
+Query: SELECT * FROM users WHERE username = '''
+  </pre>
+  <p class="meta">The error above is static text simulating a MySQL error leak.</p>
+</div>
+
+<!-- ======================================================
+     Expected field discovery summary (for manual verification)
+     ====================================================== -->
+<div class="section">
+  <h2>Expected Field Discovery Results</h2>
+  <p class="meta">
+    When you scan <code>http://127.0.0.1:8080/?id=1&amp;search=foo&amp;redirect=/home</code>
+    with VulnSight, the field discovery table should show:
+  </p>
+  <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;font-size:.85rem;">
+    <thead style="background:#f0f0f0;">
+      <tr><th>Field ID</th><th>Param Name</th><th>Source</th><th>Form</th><th>Method</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>F001</td><td>id</td><td>URL param</td><td>—</td><td>GET</td></tr>
+      <tr><td>F002</td><td>search</td><td>URL param</td><td>—</td><td>GET</td></tr>
+      <tr><td>F003</td><td>redirect</td><td>URL param</td><td>—</td><td>GET</td></tr>
+      <tr><td>F004</td><td>q</td><td>Form field</td><td>search-form</td><td>GET</td></tr>
+      <tr style="background:#fff3cd;"><td>F005</td><td><strong>username</strong></td><td>Form field</td><td>search-form (Form A)</td><td>GET</td></tr>
+      <tr><td>F006</td><td>next</td><td>Form field</td><td>redirect-form</td><td>GET</td></tr>
+      <tr><td>F007</td><td>url</td><td>Form field</td><td>redirect-form</td><td>GET</td></tr>
+      <tr style="background:#fff3cd;"><td>F008</td><td><strong>username</strong></td><td>Form field</td><td>login-form (Form B)</td><td>POST</td></tr>
+      <tr><td>F009</td><td>password</td><td>Form field</td><td>login-form</td><td>POST</td></tr>
+    </tbody>
+  </table>
+  <p class="meta" style="margin-top:.6rem;">
+    ✅ F005 and F008 share the name <code>username</code> but have different field IDs —
+    this proves the unique-ID system works correctly.
+  </p>
+</div>
+
+<footer style="margin-top:3rem;padding-top:1rem;border-top:1px solid #eee;font-size:.8rem;color:#999;">
+  VulnSight acceptance test target — local use only.
+</footer>
+
+</body>
+</html>

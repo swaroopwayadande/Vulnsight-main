@@ -27,6 +27,53 @@ function esc(str) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+function formatApiError(detail, status) {
+  const fallback = `Request failed (${status}).`;
+  if (detail == null) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail.map(d => d?.msg || d?.message || String(d)).join('; ') || fallback;
+  }
+  if (typeof detail === 'object') {
+    if (detail.detail && detail.detail !== detail) return formatApiError(detail.detail, status);
+    const msg = detail.msg || detail.message;
+    if (msg) return msg;
+    try { return JSON.stringify(detail); } catch { return fallback; }
+  }
+  return String(detail);
+}
+
+// Visible feedback in the main results area. Validation failures and long scans
+// previously only changed a small status line, so the page looked stuck/empty.
+function showResultNotice(title, message, kind = 'info') {
+  if (!resultEl) return;
+  resultEl.hidden = false;
+  resultEl.innerHTML = `
+    <div class="result-notice result-notice-${esc(kind)}">
+      <div class="panel-kicker">${esc(kind === 'running' ? 'Assessment in progress' : 'Assessment status')}</div>
+      <h2>${esc(title)}</h2>
+      <p>${esc(message)}</p>
+    </div>`;
+  resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// After the 10-second UI window, open the dashboard immediately. The request
+// is deliberately left running in the background: when it returns, the real
+// findings and field selectors replace this shell automatically.
+function showDashboardFallback(reason) {
+  if (!resultEl) return;
+  resultEl.hidden = false;
+  resultEl.innerHTML = `
+    <div class="result-notice result-notice-warning">
+      <div class="panel-kicker">Assessment status</div>
+      <h2>Dashboard ready</h2>
+      <p>${esc(reason)} The assessment is still running in the background. Findings and field selectors will appear here automatically.</p>
+    </div>
+    <div class="panel" style="margin-top:12px">
+      <p class="muted">Quick checks are passive and safe. After this finishes, use Discover Fields to list JavaScript-created inputs, probe them here, then generate the report.</p>
+    </div>`;
+  resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
 
 // ── Manual field registry — keyed by M-ID, stores full field descriptor ───── //
 // This is session-scoped state tied to the current scan result.
@@ -68,35 +115,279 @@ const btnSpinner = document.getElementById('btn-spinner');
 const statusEl   = document.getElementById('status');
 const resultEl   = document.getElementById('result');
 
-form.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  if (!document.getElementById('authorized').checked) {
-    statusEl.textContent = 'Please confirm authorization before running an assessment.';
+const stopBtn    = document.getElementById('stop-btn');
+if (stopBtn) {
+  stopBtn.addEventListener('click', async () => {
+    try {
+      await fetch('/api/scans/stop', { method: 'POST' });
+      statusEl.textContent = 'Stop requested — current request will finish, then probing will stop.';
+    } catch { statusEl.textContent = 'Could not send stop request.'; }
+  });
+}
+
+// ── Scan progress (bounded synthetic stages while the API request runs) ───── //
+const progressEl    = document.getElementById('scan-progress');
+const progressBar   = document.getElementById('progress-bar');
+const progressLabel = document.getElementById('progress-label');
+let progressTimer    = null;
+let scanInFlight     = false;
+let resultGeneration = 0;
+let lastAttemptedUrl = '';
+const SCAN_UI_TIMEOUT_MS = 10000;
+const SCAN_STAGES = [
+  ['Validating target and authorization…', 12],
+  ['Fetching baseline response…', 30],
+  ['Running passive security checks…', 55],
+  ['Discovering injection points…', 75],
+  ['Building assessment report…', 92],
+];
+
+function startScanProgress() {
+  let stage = 0;
+  const startedAt = Date.now();
+  if (progressEl) progressEl.hidden = false;
+  const applyStage = () => {
+    const [label, pct] = SCAN_STAGES[Math.min(stage, SCAN_STAGES.length - 1)];
+    const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    const remaining = Math.max(0, Math.ceil((SCAN_UI_TIMEOUT_MS - (Date.now() - startedAt)) / 1000));
+    const text = stage < SCAN_STAGES.length
+      ? label
+      : `Still working… ${elapsed}s elapsed · dashboard in ${remaining}s`;
+    if (progressLabel) progressLabel.textContent = text;
+    if (progressBar) progressBar.style.width = `${pct}%`;
+    stage += 1;
+  };
+  applyStage();
+  if (progressTimer) clearInterval(progressTimer);
+  progressTimer = setInterval(applyStage, 1400);
+}
+
+function stopScanProgress(completed) {
+  if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+  if (!progressEl) return;
+  if (completed) {
+    if (progressLabel) progressLabel.textContent = 'Assessment complete.';
+    if (progressBar) progressBar.style.width = '100%';
+  }
+  progressEl.hidden = true;
+}
+
+// ── Payload library management ────────────────────────────────────────────── //
+function selectedCategories(vulnType) {
+  const list = document.getElementById(`${vulnType}-category-list`);
+  if (!list) return [];
+  return [...list.querySelectorAll('input[type="checkbox"]:checked')].map(cb => cb.value);
+}
+
+function usageSummaryHTML(usage) {
+  const totals = usage?.totals || { used: 0, total: 0 };
+  const session = usage?.session || {};
+  const sqli = session.sqli || { used: 0, total: 0 };
+  const xss = session.xss || { used: 0, total: 0 };
+  return `
+    <div class="payload-usage" role="status">
+      <strong>Payloads used this session:</strong>
+      <span class="stat-pill used">${Number(totals.used || 0)} / ${Number(totals.total || 0)} total</span>
+      <span class="stat-pill">SQLi ${Number(sqli.used || 0)} / ${Number(sqli.total || 0)}</span>
+      <span class="stat-pill">XSS ${Number(xss.used || 0)} / ${Number(xss.total || 0)}</span>
+    </div>
+  `;
+}
+
+function renderPayloadStats(data) {
+  const el = document.getElementById('payload-stats');
+  if (!el) return;
+  const bySource = data.by_source || {};
+  const categories = Object.entries(data.by_category || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([name, count]) => `<span class="stat-pill">${esc(name)}: <strong>${count}</strong></span>`)
+    .join('');
+  const reload = data.last_reload_utc
+    ? new Date(data.last_reload_utc).toLocaleString()
+    : 'not yet loaded';
+  el.innerHTML = `
+    <div class="payload-totals">
+      <span class="stat-pill">Total: <strong>${Number(data.payload_count || data.total || 0)}</strong></span>
+      <span class="stat-pill">SQLi: <strong>${Number(data.sqli_total || 0)}</strong></span>
+      <span class="stat-pill">XSS: <strong>${Number(data.xss_total || 0)}</strong></span>
+      <span class="stat-pill">payload/: <strong>${Number(bySource.payload || 0)}</strong></span>
+      <span class="stat-pill">payods/: <strong>${Number(bySource.payods || 0)}</strong></span>
+      <span class="stat-pill">PayloadsAllTheThings/: <strong>${Number(bySource.PayloadsAllTheThings || 0)}</strong></span>
+    </div>
+    ${usageSummaryHTML(data.usage)}
+    <div class="payload-stat-categories"><span class="muted">Categories:</span>${categories || '<span class="muted">none</span>'}</div>
+    <p class="muted">Last loaded from disk: ${esc(reload)}</p>
+  `;
+}
+
+function renderCategoryList(vulnType, categories) {
+  const list = document.getElementById(`${vulnType}-category-list`);
+  if (!list) return;
+  if (!categories.length) {
+    list.innerHTML = '<span class="muted">No categories loaded.</span>';
     return;
   }
+  list.innerHTML = categories.map((name) => `
+    <label class="check category-check">
+      <input type="checkbox" value="${esc(name)}">
+      ${esc(name)}
+    </label>
+  `).join('');
+}
+
+function updateUsageDisplay(data) {
+  const strip = document.getElementById('usage-strip');
+  if (!strip || !data.payload_usage) return;
+  const usage = data.payload_usage.scan || data.payload_usage.session || {};
+  const sqli = usage.sqli || { used: 0, total: 0 };
+  const xss = usage.xss || { used: 0, total: 0 };
+  const vulns = data.vulnerabilities || {};
+  strip.innerHTML = `
+    <span class="stat-pill used">⚡ Payloads used: ${Number(data.payloads_used || 0)} this test</span>
+    <span class="stat-pill">SQLi ${Number(sqli.used || 0)} / ${Number(sqli.total || 0)}</span>
+    <span class="stat-pill">XSS ${Number(xss.used || 0)} / ${Number(xss.total || 0)}</span>
+    <span class="stat-pill">Vulnerabilities: SQLi ${Number(vulns['SQL Injection'] || 0)} · XSS ${Number(vulns['XSS'] || 0)}</span>
+  `;
+}
+
+async function loadPayloadLibrary() {
+  try {
+    const res = await fetch('/api/payloads');
+    const data = await res.json();
+    if (!res.ok) throw new Error(formatApiError(data.detail, res.status));
+    renderPayloadStats(data);
+    const byVuln = data.categories_by_vulnerability || {};
+    renderCategoryList('sqli', byVuln.sqli || []);
+    renderCategoryList('xss', byVuln.xss || []);
+  } catch (err) {
+    const el = document.getElementById('payload-stats');
+    if (el) el.textContent = `Could not load payload statistics: ${err.message}`;
+  }
+}
+
+const payloadReloadBtn = document.getElementById('payload-reload');
+if (payloadReloadBtn) {
+  payloadReloadBtn.addEventListener('click', async () => {
+    payloadReloadBtn.disabled = true;
+    payloadReloadBtn.textContent = 'Reloading…';
+    try {
+      const res = await fetch('/api/payloads/reload', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(formatApiError(data.detail, res.status));
+      await loadPayloadLibrary();
+    } catch (err) {
+      console.error('Payload reload failed:', err);
+    } finally {
+      payloadReloadBtn.disabled = false;
+      payloadReloadBtn.textContent = '↻ Reload from disk';
+    }
+  });
+}
+
+loadPayloadLibrary();
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (scanInFlight || submitBtn.disabled) return;
+  if (!document.getElementById('authorized').checked) {
+    const msg = 'Please confirm authorization before running an assessment.';
+    statusEl.textContent = msg;
+    showResultNotice('Assessment not started', msg, 'error');
+    document.getElementById('authorized').focus();
+    return;
+  }
+  const enteredUrl = urlInput.value.trim();
+  if (!enteredUrl) {
+    const msg = 'Enter a complete HTTP or HTTPS URL.';
+    statusEl.textContent = msg;
+    showResultNotice('Assessment not started', msg, 'error');
+    urlInput.focus();
+    return;
+  }
+  if (!/^https?:\/\//i.test(enteredUrl)) {
+    const msg = 'Only complete HTTP or HTTPS URLs are accepted. Include http:// or https://.';
+    statusEl.textContent = msg;
+    showResultNotice('Assessment not started', msg, 'error');
+    urlInput.focus();
+    return;
+  }
+  lastAttemptedUrl = enteredUrl;
+  const scanGeneration = ++resultGeneration;
+  scanInFlight = true;
   const payload = {
-    url:         urlInput.value.trim(),
+    url:         enteredUrl,
     authorized:  true,
     local_lab:   document.getElementById('local-lab').checked,
-    path_checks: document.getElementById('paths').checked,
+    path_checks: document.getElementById('deep-checks')?.checked || false,
+    deep_checks: document.getElementById('deep-checks')?.checked || false,
     active_sqli: document.getElementById('active-sqli').checked,
     use_browser: document.getElementById('use-browser')?.checked || false,
+    sqli_categories: selectedCategories('sqli'),
+    store:       document.getElementById('store-scan')?.checked || false,
   };
   submitBtn.disabled = true;
   btnLabel.textContent = 'Scanning…';
   btnSpinner.hidden = false;
   statusEl.textContent = '';
-  resultEl.hidden = true;
   _resetManualRegistry();
+  let scanSucceeded = false;
+  let responseReceived = false;
+  let timedOut = false;
+  const controller = new AbortController();
+  let timeoutId = null;
+  startScanProgress();
+  showResultNotice(
+    'Running assessment',
+    `Assessing ${enteredUrl}. Findings and field selectors will appear here automatically.`,
+    'running'
+  );
+  if (stopBtn) stopBtn.hidden = false;
+
+  // Hard UI window: open the dashboard at 10s even on a slow target. The
+  // request is NOT aborted and no global stop flag is set, so the assessment
+  // can finish safely and replace the dashboard shell with real results.
+  timeoutId = setTimeout(() => {
+    if (scanSucceeded || responseReceived || scanGeneration !== resultGeneration) return;
+    timedOut = true;
+    const reason = `Assessment exceeded the ${SCAN_UI_TIMEOUT_MS / 1000}-second window. Dashboard is open; results will appear here when ready.`;
+    statusEl.textContent = reason;
+    showDashboardFallback(reason);
+  }, SCAN_UI_TIMEOUT_MS);
 
   try {
-    const res  = await fetch('/api/scans', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const res = await fetch('/api/scans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    responseReceived = true;
     const data = await res.json();
-    if (!res.ok) { statusEl.textContent = data.detail || `Request failed (${res.status}).`; return; }
-    renderResult(data);
-    refreshHistory();
-  } catch { statusEl.textContent = 'Network error — is the server running?'; }
-  finally {
+    if (!res.ok) {
+      const msg = formatApiError(data.detail, res.status);
+      statusEl.textContent = msg;
+      if (scanGeneration === resultGeneration) {
+        showResultNotice('Assessment failed', msg, 'error');
+      }
+      return;
+    }
+    scanSucceeded = true;
+    if (scanGeneration === resultGeneration) {
+      renderResult(data);
+      refreshHistory();
+      loadPayloadLibrary();
+    }
+  } catch {
+    const msg = 'Network error — is the server running?';
+    statusEl.textContent = msg;
+    if (scanGeneration === resultGeneration) {
+      showResultNotice('Assessment failed', msg, 'error');
+    }
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    stopScanProgress(scanSucceeded);
+    scanInFlight = false;
+    if (stopBtn) stopBtn.hidden = true;
     submitBtn.disabled = false;
     btnLabel.textContent = 'Run assessment';
     btnSpinner.hidden = true;
@@ -107,6 +398,19 @@ form.addEventListener('submit', async (e) => {
 function renderResult(data) {
   resultEl.hidden = false;
   resultEl.innerHTML = buildResultHTML(data);
+  window._sqliProbeConfirmed = false;
+  window._xssProbeConfirmed = false;
+  _resetManualRegistry();
+
+  const scanErrors = (data.errors || []).filter(Boolean);
+  if (scanErrors.length) {
+    resultEl.insertAdjacentHTML('afterbegin', `
+      <div class="result-notice result-notice-warning">
+        <div class="panel-kicker">Assessment warnings</div>
+        <h2>Some checks could not complete</h2>
+        <p>${esc(scanErrors.join(' '))}</p>
+      </div>`);
+  }
 
   // Category filter tabs
   const tabs  = resultEl.querySelectorAll('.filter-tab');
@@ -136,6 +440,8 @@ function renderResult(data) {
   attachInjectionPanelListeners(data);
   // Wire up the XSS panel
   attachXssPanelListeners(data);
+  // Make Auto/Manual field controls functional in both panels.
+  attachModeListeners(resultEl);
 }
 
 function updateVisibleCount(container, cards) {
@@ -212,10 +518,22 @@ function buildResultHTML(d) {
   // ── XSS panel ──
   const xssHTML = buildXssPanel(points, scanUrl, scanId, d);
 
+  const scanUsage = (d.payload_usage || {}).scan || {};
+  const scanSqli = scanUsage.sqli || { used: 0, total: 0 };
+  const scanXss  = scanUsage.xss  || { used: 0, total: 0 };
+  const usageStrip = `
+    <div id="usage-strip" class="usage-strip">
+      <span class="stat-pill used">⚡ Payloads used in this assessment: ${Number(d.payloads_used || 0)}</span>
+      <span class="stat-pill">SQLi ${Number(scanSqli.used || 0)} / ${Number(scanSqli.total || 0)}</span>
+      <span class="stat-pill">XSS ${Number(scanXss.used || 0)} / ${Number(scanXss.total || 0)}</span>
+      <span class="stat-pill">Vulnerabilities: SQLi ${Number((d.vulnerabilities || {})['SQL Injection'] || 0)} · XSS ${Number((d.vulnerabilities || {})['XSS'] || 0)}</span>
+    </div>`;
+
   return `<div class="panel">
     <h2>Assessment: <span style="color:var(--accent)">${esc(d.hostname || d.target || '')}</span></h2>
     <p class="muted" style="font-size:.82rem;margin-bottom:14px">${esc(d.timestamp_utc || '')}</p>
 
+    ${usageStrip}
     ${urlBanner}
     ${tlsHTML}
     <div class="summary-grid">${sevCards}</div>
@@ -279,6 +597,7 @@ function buildInjectionPointsPanel(points, scanUrl, scanId, scanData) {
   };
 
   const tableHTML = points.length ? `
+    <div class="table-scroll">
     <table class="inj-table">
       <thead><tr>
         <th style="width:36px"><input type="checkbox" id="inj-select-all" aria-label="Select all" title="Select all"></th>
@@ -287,7 +606,8 @@ function buildInjectionPointsPanel(points, scanUrl, scanId, scanData) {
         <th title="Auto: fuzz this field. Manual: hold constant with the value you specify.">Mode</th>
       </tr></thead>
       <tbody>${points.map(makeRow).join('')}</tbody>
-    </table>` : '';
+    </table>
+    </div>` : '';
 
   const noPointsMsg = !points.length ? `
     <p class="muted" style="font-size:.84rem;padding:8px 0 4px">
@@ -311,8 +631,8 @@ function buildInjectionPointsPanel(points, scanUrl, scanId, scanData) {
       <summary style="cursor:pointer;font-size:.82rem;color:var(--accent);margin:10px 0 6px">
         ➕ Add Manual Field
       </summary>
-      <div class="inj-manual-form" id="sqli-manual-form" style="margin-top:8px;padding:10px;background:var(--surface2,rgba(255,255,255,.04));border-radius:6px;border:1px solid var(--line)">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
+      <div class="inj-manual-form" id="sqli-manual-form" style="margin-top:8px;padding:10px;background:var(--surface2,rgba(255,255,255,.04));border-radius:6px;border:1px solid var(--line);min-width:0">
+        <div class="inj-manual-grid">
           <div>
             <label style="font-size:.75rem;color:var(--muted);display:block;margin-bottom:3px">Parameter name *</label>
             <input type="text" id="sqli-m-name" class="inj-custom-input" placeholder="e.g. id, search, user" style="width:100%">
@@ -430,9 +750,9 @@ function attachInjectionPanelListeners(scanData) {
   }
 
   panel.addEventListener('change', (e) => {
-    if (e.target.classList.contains('inj-field-check') || e.target === selectAll) {
-      if (e.target === selectAll) {
-        getChecks().forEach(cb => { cb.checked = selectAll.checked; });
+    if (e.target.classList.contains('inj-field-check') || e.target.id === 'inj-select-all') {
+      if (e.target.id === 'inj-select-all') {
+        getChecks().forEach(cb => { cb.checked = e.target.checked; });
       }
       updateCount();
     }
@@ -513,13 +833,16 @@ function attachInjectionPanelListeners(scanData) {
       // Ensure table exists in panel
       let tbl = panel.querySelector('.inj-table');
       if (!tbl) {
+        const wrap = document.createElement('div');
+        wrap.className = 'table-scroll';
         tbl = document.createElement('table');
         tbl.className = 'inj-table';
         tbl.innerHTML = `<thead><tr>
           <th style="width:36px"><input type="checkbox" id="inj-select-all" aria-label="Select all"></th>
           <th>Field ID</th><th>Risk</th><th>Parameter</th><th>Source</th><th>Location</th><th>Hint</th>
         </tr></thead><tbody></tbody>`;
-        panel.querySelector('#sqli-manual-details').before(tbl);
+        wrap.appendChild(tbl);
+        panel.querySelector('#sqli-manual-details').before(wrap);
       }
       tbl.querySelector('tbody').appendChild(row);
 
@@ -603,11 +926,12 @@ function attachInjectionPanelListeners(scanData) {
             manual_values: collectManualValues(panel),
             local_lab: document.getElementById('local-lab')?.checked || false,
             time_based: timeBased,
+            categories: selectedCategories('sqli'),
           }),
         });
         const data = await res.json();
         if (!res.ok) {
-          probeStatus.textContent = `Probe failed: ${data.detail || res.status}`;
+          probeStatus.textContent = `Probe failed: ${formatApiError(data.detail, res.status)}`;
           return;
         }
         probeStatus.textContent = `✓ Tested fields: [${(data.probed_field_ids || []).join(', ')}]`;
@@ -627,6 +951,8 @@ function attachInjectionPanelListeners(scanData) {
           }
         }
         probeContainer.innerHTML = html;
+        updateUsageDisplay(data);
+        loadPayloadLibrary();
         probeContainer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       } catch (err) {
         probeStatus.textContent = `Network error: ${err.message}`;
@@ -734,10 +1060,12 @@ function buildProbeResultsPanel(probes, title, icon, isTimeBased) {
       ${metaLine} · ${footerNote}
       <a class="inj-cheatlink" href="/static/sqli-cheatsheet.html" target="_blank">Open cheat sheet →</a>
     </p>
-    <table class="inj-table">
-      <thead><tr><th>Result</th><th>Field ID / Param</th><th>Payload</th><th>Detail</th>${timingHeader}</tr></thead>
-      <tbody>${rows}</tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="inj-table">
+        <thead><tr><th>Result</th><th>Field ID / Param</th><th>Payload</th><th>Detail</th>${timingHeader}</tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
   </div>`;
 }
 
@@ -778,6 +1106,7 @@ function buildXssPanel(points, scanUrl, scanId, scanData) {
   };
 
   const tableHTML = points.length ? `
+    <div class="table-scroll">
     <table class="inj-table">
       <thead><tr>
         <th style="width:36px"><input type="checkbox" id="xss-select-all" aria-label="Select all" title="Select all"></th>
@@ -785,7 +1114,8 @@ function buildXssPanel(points, scanUrl, scanId, scanData) {
         <th>Risk</th><th>Parameter / Field</th><th>Source</th><th>Location</th><th>Testing hint</th>
       </tr></thead>
       <tbody>${points.map(makeRow).join('')}</tbody>
-    </table>` : '';
+    </table>
+    </div>` : '';
 
   const noPointsMsg = !points.length ? `
     <p class="muted" style="font-size:.84rem;padding:8px 0 4px">
@@ -809,8 +1139,8 @@ function buildXssPanel(points, scanUrl, scanId, scanData) {
       <summary style="cursor:pointer;font-size:.82rem;color:var(--accent);margin:10px 0 6px">
         ➕ Add Manual Field
       </summary>
-      <div class="inj-manual-form" id="xss-manual-form" style="margin-top:8px;padding:10px;background:var(--surface2,rgba(255,255,255,.04));border-radius:6px;border:1px solid var(--line)">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
+      <div class="inj-manual-form" id="xss-manual-form" style="margin-top:8px;padding:10px;background:var(--surface2,rgba(255,255,255,.04));border-radius:6px;border:1px solid var(--line);min-width:0">
+        <div class="inj-manual-grid">
           <div>
             <label style="font-size:.75rem;color:var(--muted);display:block;margin-bottom:3px">Parameter name *</label>
             <input type="text" id="xss-m-name" class="inj-custom-input" placeholder="e.g. q, search, msg" style="width:100%">
@@ -919,9 +1249,9 @@ function attachXssPanelListeners(scanData) {
   }
 
   panel.addEventListener('change', (e) => {
-    if (e.target.classList.contains('xss-field-check') || e.target === selectAll) {
-      if (e.target === selectAll) {
-        getChecks().forEach(cb => { cb.checked = selectAll.checked; });
+    if (e.target.classList.contains('xss-field-check') || e.target.id === 'xss-select-all') {
+      if (e.target.id === 'xss-select-all') {
+        getChecks().forEach(cb => { cb.checked = e.target.checked; });
       }
       updateCount();
     }
@@ -986,13 +1316,16 @@ function attachXssPanelListeners(scanData) {
 
       let tbl = panel.querySelector('.inj-table');
       if (!tbl) {
+        const wrap = document.createElement('div');
+        wrap.className = 'table-scroll';
         tbl = document.createElement('table');
         tbl.className = 'inj-table';
         tbl.innerHTML = `<thead><tr>
           <th style="width:36px"><input type="checkbox" id="xss-select-all" aria-label="Select all"></th>
           <th>Field ID</th><th>Risk</th><th>Parameter</th><th>Source</th><th>Location</th><th>Hint</th>
         </tr></thead><tbody></tbody>`;
-        panel.querySelector('#xss-manual-details').before(tbl);
+        wrap.appendChild(tbl);
+        panel.querySelector('#xss-manual-details').before(wrap);
       }
       tbl.querySelector('tbody').appendChild(row);
 
@@ -1062,13 +1395,16 @@ function attachXssPanelListeners(scanData) {
             manual_fields: manualFieldDescriptors,  // full descriptors (preferred)
             manual_values: collectManualValues(panel),
             local_lab: document.getElementById('local-lab')?.checked || false,
+            categories: selectedCategories('xss'),
           }),
         });
         const data = await res.json();
-        if (!res.ok) { probeStatus.textContent = `Probe failed: ${data.detail || res.status}`; return; }
+        if (!res.ok) { probeStatus.textContent = `Probe failed: ${formatApiError(data.detail, res.status)}`; return; }
         probeStatus.textContent = `✓ Tested fields: [${(data.probed_field_ids || []).join(', ')}]`;
         const xssPerPayload = buildPerPayloadResults(data.results || [], true, false);
         probeContainer.innerHTML = xssPerPayload || buildXssProbeResultsPanel(data.results || []);
+        updateUsageDisplay(data);
+        loadPayloadLibrary();
         probeContainer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       } catch (err) {
         probeStatus.textContent = `Network error: ${err.message}`;
@@ -1151,10 +1487,12 @@ function buildXssProbeResultsPanel(probes) {
       Tested: ${tested} · Skipped: ${skipped} · Safe canary payloads only · Reflected = unescaped verbatim echo
       <a class="inj-cheatlink" href="/static/xss-cheatsheet.html" target="_blank">Open XSS cheat sheet →</a>
     </p>
-    <table class="inj-table">
-      <thead><tr><th>Result</th><th>Field ID / Param</th><th>Payload</th><th>Detail</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="inj-table">
+        <thead><tr><th>Result</th><th>Field ID / Param</th><th>Payload</th><th>Detail</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
   </div>`;
 }
 
@@ -1198,7 +1536,7 @@ async function refreshHistory() {
     const histEl = document.getElementById('history');
     if (!histEl) return;
     if (!scans.length) {
-      histEl.innerHTML = '<p class="muted empty-state">No assessments yet. Completed scans are stored in the local project database.</p>';
+      histEl.innerHTML = '<p class="muted empty-state">No stored assessments yet. Quick assessments stay in this browser session unless you choose Save to history.</p>';
       updateClearHistoryState();
       return;
     }
@@ -1217,15 +1555,15 @@ function attachHistoryListeners() {
   document.querySelectorAll('.history-item[data-id]').forEach(link => {
     link.addEventListener('click', async (e) => {
       e.preventDefault();
-      window._sqliProbeConfirmed = false; // reset for each new result view
-      window._xssProbeConfirmed  = false;
-      _resetManualRegistry();             // reset manual field registry for new scan view
+      const historyGeneration = ++resultGeneration;
       try {
         const res = await fetch(`/api/scans/${encodeURIComponent(link.dataset.id)}`);
-        if (!res.ok) return;
+        if (!res.ok || historyGeneration !== resultGeneration) return;
         const data = await res.json();
+        if (historyGeneration !== resultGeneration) return;
         renderResult(data);
-        resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const selector = document.getElementById('inj-selector-panel');
+        (selector || resultEl).scrollIntoView({ behavior: 'smooth', block: 'start' });
       } catch { /* non-fatal */ }
     });
   });
@@ -1242,13 +1580,15 @@ const clearHistoryBtn = document.getElementById('clear-history');
 if (clearHistoryBtn) {
   clearHistoryBtn.addEventListener('click', async () => {
     if (!document.getElementById('history')?.querySelector('.history-item')) return;
-    const ok = window.confirm('Clear all stored assessments from this machine? This cannot be undone.');
-    if (!ok) return;
+    const phrase = window.prompt(
+      'Type CLEAR to permanently delete all stored assessments, field selectors and reports:'
+    );
+    if (phrase !== 'CLEAR') return;
     try {
       const res = await fetch('/api/scans', { method: 'DELETE' });
       if (!res.ok) return;
       document.getElementById('history').innerHTML =
-        '<p class="muted empty-state">No assessments yet. Completed scans are stored in the local project database.</p>';
+        '<p class="muted empty-state">No stored assessments yet. Quick assessments stay in this browser session unless you choose Save to history.</p>';
       resultEl.hidden = true;
       resultEl.innerHTML = '';
       updateClearHistoryState();
@@ -1258,6 +1598,13 @@ if (clearHistoryBtn) {
 
 attachHistoryListeners();
 updateClearHistoryState();
+
+// Browsers restore checkbox state on reload. Keep the quick assessment fast
+// by clearing the heavy/deferred options on every fresh page load.
+['deep-checks', 'active-sqli', 'local-lab', 'store-scan', 'use-browser'].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.checked = false;
+});
 
 // ═══════════════════════════════════════════════════════════════════════════
 // NEW FEATURES: Crawler panel, Manual/Auto mode, Per-payload results
@@ -1303,7 +1650,7 @@ if (crawlBtn) {
       });
       const data = await res.json();
       if (!res.ok) {
-        statusEl.textContent = data.detail || `Crawl failed (${res.status}).`;
+        statusEl.textContent = formatApiError(data.detail, res.status);
         return;
       }
       renderCrawlPanel(data);
@@ -1371,7 +1718,28 @@ function renderCrawlPanel(data) {
     </div>`;
   }
 
+  // Discovery is read-only; make the next step (selectable probe fields) obvious.
+  html += `<div style="margin-top:14px">
+    <button class="btn-probe" id="crawl-to-scan-btn" type="button">
+      ▶ Run quick assessment with browser field discovery to enable probing
+    </button>
+  </div>`;
+
   crawlBody.innerHTML = html;
+  const toScan = document.getElementById('crawl-to-scan-btn');
+  if (toScan) {
+    toScan.addEventListener('click', () => {
+      if (!document.getElementById('authorized').checked) {
+        statusEl.textContent = 'Please confirm authorization before running an assessment.';
+        return;
+      }
+      // Use the same browser renderer that discovered these fields so the
+      // assessment returns matching field IDs for the dashboard selectors.
+      const browserToggle = document.getElementById('use-browser');
+      if (browserToggle) browserToggle.checked = true;
+      submitBtn.click();
+    });
+  }
   crawlPanel.hidden = false;
   crawlPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -1442,7 +1810,11 @@ function collectManualValues(container) {
 // ── Per-payload expandable results ────────────────────────────────────────── //
 // Groups a flat list of probe results by field_id and builds:
 //   • One summary row per field (with expand toggle)
-//   • A hidden sub-table of all payloads tried per field
+//   • A sub-table of every payload tried for that field
+// Groups with a signal (reflection / triggered error / timing anomaly) are
+// expanded automatically so the payload that worked is visible immediately.
+let _payloadViewSeq = 0;
+
 function buildPerPayloadResults(probes, isXss = false, isTimeBased = false) {
   if (!probes || probes.length === 0) return '';
 
@@ -1457,6 +1829,8 @@ function buildPerPayloadResults(probes, isXss = false, isTimeBased = false) {
     'not-selected': '⬜',
     'error':        '⚠️',
   };
+  const WORKED_STATUSES = new Set(['triggered', 'reflected', 'suspicious', 'requires-verification']);
+  const viewPrefix = `${isXss ? 'xss' : isTimeBased ? 'time' : 'sqli'}-${++_payloadViewSeq}`;
 
   // Group by field_id
   const groups = {};
@@ -1467,7 +1841,15 @@ function buildPerPayloadResults(probes, isXss = false, isTimeBased = false) {
     groups[fid].push(r);
   });
 
-  let html = '<div class="payload-results-container">';
+  let html = `
+  <div class="payload-results-container" data-payload-view="${viewPrefix}">
+    <div class="payload-view-toolbar">
+      <span class="muted">${groupOrder.length} field${groupOrder.length !== 1 ? 's' : ''} · expand a field to see every payload tried</span>
+      <span class="payload-view-actions">
+        <button type="button" class="btn-outline" onclick="toggleAllPayloadTables(this.closest('.payload-results-container'), true)">Expand all</button>
+        <button type="button" class="btn-outline" onclick="toggleAllPayloadTables(this.closest('.payload-results-container'), false)">Collapse all</button>
+      </span>
+    </div>`;
 
   groupOrder.forEach((fid, gi) => {
     const rows = groups[fid];
@@ -1479,21 +1861,23 @@ function buildPerPayloadResults(probes, isXss = false, isTimeBased = false) {
     }, 'not-selected');
     const icon = STATUS_ICON[worstStatus] || '⚪';
     const totalProbed = rows.filter(r => !['not-selected','skipped'].includes(r.status)).length;
-    const toggleId = `payload-toggle-${gi}`;
-    const wrapId   = `payload-wrap-${gi}`;
+    const worked = rows.find(r => WORKED_STATUSES.has(r.status));
+    const openByDefault = Boolean(worked);
+    const wrapId   = `payload-wrap-${viewPrefix}-${gi}`;
 
     html += `
-    <div style="border:1px solid var(--line);border-radius:var(--r-sm);margin-bottom:8px;overflow:hidden">
-      <div style="display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--panel-hover)">
-        <span style="font-size:1rem">${icon}</span>
-        <span style="font-weight:600;font-size:.85rem">${esc(fid)}</span>
-        <code class="inj-name" style="font-size:.8rem">${esc(name)}</code>
-        <span class="muted" style="font-size:.75rem">${totalProbed} probe${totalProbed !== 1 ? 's' : ''}</span>
-        <span class="payload-row-toggle" id="${toggleId}" onclick="togglePayloadTable('${wrapId}','${toggleId}')">
-          <span class="payload-toggle-arrow" id="arrow-${gi}">▶</span> Details
-        </span>
+    <div class="payload-group${openByDefault ? ' open' : ''}">
+      <div class="payload-summary">
+        <span aria-hidden="true">${icon}</span>
+        <strong>${esc(fid)}</strong>
+        <code class="inj-name">${esc(name)}</code>
+        <span class="muted">${totalProbed} probe${totalProbed !== 1 ? 's' : ''}</span>
+        ${worked ? `<span class="worked-badge">✅ Payload worked</span><code class="worked-payload">${esc(worked.payload || '—')}</code>` : ''}
+        <button type="button" class="payload-row-toggle" aria-expanded="${openByDefault}" aria-controls="${wrapId}" onclick="togglePayloadTable('${wrapId}', this)">
+          <span class="payload-toggle-arrow${openByDefault ? ' open' : ''}">▶</span> Details
+        </button>
       </div>
-      <div class="payload-subtable-wrap" id="${wrapId}">
+      <div class="payload-subtable-wrap${openByDefault ? ' open' : ''}" id="${wrapId}">
         <table class="payload-subtable">
           <thead>
             <tr>
@@ -1502,22 +1886,35 @@ function buildPerPayloadResults(probes, isXss = false, isTimeBased = false) {
               <th>Detail</th>
               <th>Request</th>
               ${isTimeBased ? '<th>Timing</th>' : '<th>HTTP</th>'}
+              <th>Detection</th>
             </tr>
           </thead>
           <tbody>`;
 
     rows.forEach(r => {
       const st = r.status || '';
-      const rowClass = ['triggered','reflected'].includes(st) ? ' class="payload-triggered"' : '';
+      const isWorked = WORKED_STATUSES.has(st);
+      const rowClass = isWorked ? ' class="payload-worked"' : '';
       const timingCell = isTimeBased
         ? `<td class="payload-snippet">${r.timing ? `Δ ${r.timing.delta_ms?.toFixed(0)}ms` : '—'}</td>`
         : `<td class="payload-snippet">${r.response_status ?? '—'}</td>`;
+      const f = r.finding || {};
+      const detection = [
+        f.technique,
+        f.confidence ? `Confidence: ${f.confidence}` : '',
+        f.status ? `Status: ${f.status}` : '',
+        (f.baseline_status !== undefined && f.test_status !== undefined)
+          ? `Baseline ${f.baseline_status} → test ${f.test_status}` : '',
+      ].filter(Boolean).map(v => esc(String(v))).join(' · ');
+      const verification = f.manual_verification
+        ? `<span class="payload-verify">Verify: ${esc(f.manual_verification)}</span>` : '';
       html += `<tr${rowClass}>
-        <td>${STATUS_ICON[st] || '⚪'} ${esc(st)}</td>
+        <td>${STATUS_ICON[st] || '⚪'} ${esc(st)}${isWorked ? '<span class="worked-badge">Worked</span>' : ''}</td>
         <td class="payload-code">${esc(r.payload || '—')}</td>
         <td>${esc(r.detail || '')}</td>
         <td class="payload-request">${esc((r.request_summary || '').slice(0, 100))}</td>
         ${timingCell}
+        <td class="payload-finding">${detection || '—'}${verification}</td>
       </tr>`;
     });
 
@@ -1528,13 +1925,29 @@ function buildPerPayloadResults(probes, isXss = false, isTimeBased = false) {
   return html;
 }
 
-function togglePayloadTable(wrapId, toggleId) {
-  const wrap   = document.getElementById(wrapId);
-  const toggle = document.getElementById(toggleId);
+function togglePayloadTable(wrapId, toggle) {
+  const wrap = document.getElementById(wrapId);
   if (!wrap) return;
   const isOpen = wrap.classList.toggle('open');
-  const arrow  = toggle?.querySelector('.payload-toggle-arrow');
-  if (arrow) arrow.classList.toggle('open', isOpen);
+  wrap.closest('.payload-group')?.classList.toggle('open', isOpen);
+  if (typeof toggle === 'string') toggle = document.getElementById(toggle);
+  if (toggle) {
+    toggle.setAttribute('aria-expanded', String(isOpen));
+    const arrow = toggle.querySelector('.payload-toggle-arrow');
+    if (arrow) arrow.classList.toggle('open', isOpen);
+  }
+}
+
+function toggleAllPayloadTables(container, open) {
+  if (!container) return;
+  container.querySelectorAll('.payload-subtable-wrap').forEach(wrap => {
+    wrap.classList.toggle('open', open);
+    wrap.closest('.payload-group')?.classList.toggle('open', open);
+    const btn = wrap.closest('.payload-group')?.querySelector('.payload-row-toggle');
+    if (btn) btn.setAttribute('aria-expanded', String(open));
+    const arrow = btn?.querySelector('.payload-toggle-arrow');
+    if (arrow) arrow.classList.toggle('open', open);
+  });
 }
 
 // ── Patch existing probe result panels to use per-payload layout ────────────

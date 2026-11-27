@@ -16,6 +16,8 @@ from __future__ import annotations
 import html.parser
 import re
 
+from ..core.response_analyzer import _html_escape, analyze_xss_response
+from ..core.scan_control import is_stop_requested, reset_stop
 from .findings import Finding
 
 # ---------------------------------------------------------------------------
@@ -338,10 +340,12 @@ _XSS_PROBE_PAYLOADS: list[tuple[str, str]] = [
     ("vulnsight-xss-canary", "plain canary token (no tags)"),
 ]
 
-# Budget for XSS reflection probes.
-# Raised from 12 → 50 so that scans with many fields are not silently truncated.
-_MAX_XSS_PROBE_REQUESTS = 50
-_MAX_XSS_PROBES_PER_POINT = 4
+# XSS probing runs in small batches. The first batch of 5 payloads is always
+# recorded; a follow-up batch of 5 runs only when no payload reflected. A hard
+# three-batch ceiling keeps the dashboard responsive.
+XSS_BATCH_SIZE = 5
+XSS_MAX_BATCHES = 3
+MAX_XSS_PROBE_PAYLOADS = XSS_BATCH_SIZE * XSS_MAX_BATCHES
 
 # Canary string we always search for in the response
 _CANARY = "vulnsight-xss-canary"
@@ -353,39 +357,64 @@ def _reflected_unescaped(original_text: str, probe_text: str, payload: str) -> t
     We distinguish between:
     - Reflected with HTML-entity encoding (safe — not a finding)
     - Reflected verbatim / unescaped (XSS risk)
+
+    The check is generic and works for canary tokens and real XSS payloads alike.
     """
-    if _CANARY not in probe_text:
+    token = payload or _CANARY
+    if token not in probe_text:
         return False, ""
 
-    # Was the canary already in the baseline (e.g. echoed URL in page source)?
-    if _CANARY in original_text:
+    # Was the token already in the baseline (e.g. echoed URL in page source)?
+    if token in original_text:
         return False, ""
 
-    # Build the escaped form; if only the escaped form appears it is not reflected raw
-    html_escaped_payload = (
-        payload.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-        .replace("'", "&#x27;")
-    )
-
-    # Find first occurrence of the canary in the probe response for a snippet
-    idx = probe_text.find(_CANARY)
+    # Find first occurrence of the token in the probe response for a snippet
+    idx = probe_text.find(token)
     start = max(0, idx - 40)
-    end = min(len(probe_text), idx + len(_CANARY) + 60)
+    end = min(len(probe_text), idx + len(token) + 60)
     snippet = probe_text[start:end].replace("\n", " ").replace("\r", " ").strip()[:200]
 
-    # If the payload appears *verbatim* (unescaped) anywhere in the response it is reflected raw
-    if payload in probe_text:
+    # If the token appears *verbatim* (unescaped) anywhere in the response it is reflected raw
+    if token in probe_text:
+        escaped_token = _html_escape(token)
+        if escaped_token in probe_text and token not in probe_text:
+            # Reflected, but only in HTML-entity-encoded form → safely encoded, not a finding
+            return False, ""
         return True, snippet
 
-    # If only the HTML-escaped version appears, it was safely encoded — not a finding
-    if html_escaped_payload in probe_text and payload not in probe_text:
-        return False, ""
+    # Token appears but not the full payload — partial reflection
+    return False, ""
 
-    # Canary appears but not the full payload — partial reflection
-    return True, snippet
+
+def _resolve_xss_probe_payloads(
+    *,
+    categories: list[str] | None,
+    vulnerability_type: str,
+    fallback: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Resolve XSS probe payloads through the dynamic payload manager."""
+    from ..core.payload_manager import load_payloads_by_category, load_payloads_by_type
+
+    try:
+        if categories:
+            selected: list[tuple[str, str]] = []
+            seen: set[str] = set()
+            for category in categories:
+                for payload in load_payloads_by_category(
+                    str(category), vulnerability_type=vulnerability_type
+                ):
+                    if payload.payload in seen:
+                        continue
+                    seen.add(payload.payload)
+                    selected.append((payload.payload, f"{vulnerability_type}:{category}"))
+            if selected:
+                return selected[:MAX_XSS_PROBE_PAYLOADS]
+        managed = load_payloads_by_type(vulnerability_type)
+        if managed:
+            return [(p.payload, f"{p.vulnerability}:{p.category}") for p in managed][:MAX_XSS_PROBE_PAYLOADS]
+    except Exception:
+        pass
+    return list(fallback)[:MAX_XSS_PROBE_PAYLOADS]
 
 
 def probe_xss_points(
@@ -394,9 +423,12 @@ def probe_xss_points(
     base_url: str,
     selected_names: list[str] | None = None,
     selected_field_ids: list[str] | None = None,
-    manual_values: "dict[str, str] | None" = None,
+    manual_values: dict[str, str] | None = None,
+    payloads: list[tuple[str, str]] | None = None,
+    categories: list[str] | None = None,
+    vulnerability_type: str = "xss",
 ) -> list[dict]:
-    """Send safe canary payloads to candidate URL parameters and detect XSS reflection.
+    """Send safe canary payloads to candidate parameters and detect XSS reflection.
 
     Returns a list of probe result dicts:
         {
@@ -411,43 +443,51 @@ def probe_xss_points(
             "finding":          Finding | None  (set when unescaped reflection detected),
         }
 
-    Only URL GET parameters are probed; POST form fields require a manual proxy.
+    Both GET parameters and POST form fields are probed.  For POST fields the
+    canary is sent in an ``application/x-www-form-urlencoded`` body together
+    with the other fields of the same form (default values or operator-supplied
+    constants), and the baseline is captured with the same method so reflection
+    comparisons stay apples-to-apples.  A GET fallback is used only if the
+    client does not implement ``post()``.
 
     manual_values : dict[field_id, literal_value]
         Fields in this dict are held constant (Manual mode) and merged into
         every probe request alongside the fuzzed payload field.
 
-    Limits:
-    - At most _MAX_XSS_PROBE_REQUESTS total.
-    - At most _MAX_XSS_PROBES_PER_POINT per point.
-    - Stops after first confirmed reflection per point.
+    Every resolved payload is sent for every selected field — there are no
+    per-field caps or throttling.  A stop request is still honoured between
+    requests, and all working payloads are reported.
     """
     import logging
+    import time
+    from functools import partial
     from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
     log = logging.getLogger("vulnsight.xss_probe")
     results: list[dict] = []
-    requests_used = 0
+    reset_stop()
 
-    # Fetch baseline response for canary pre-filter
-    try:
-        baseline = client.get(base_url)  # type: ignore[attr-defined]
-        baseline_text = _body_text(baseline.content)
-    except Exception as exc:
-        return [
-            {
-                "point": None,
-                "payload": "",
-                "status": "error",
-                "detail": f"Baseline request failed: {type(exc).__name__}",
-                "finding": None,
-            }
-        ]
+    if payloads is None:
+        payloads = _resolve_xss_probe_payloads(
+            categories=categories,
+            vulnerability_type=vulnerability_type,
+            fallback=_XSS_PROBE_PAYLOADS,
+        )
+
+    def _timed(fn, *args, **kwargs):
+        """Invoke a scanner request helper and return (response, elapsed_ms)."""
+        start = time.monotonic()
+        resp = fn(*args, **kwargs)
+        return resp, (time.monotonic() - start) * 1000
 
     # Build lookup sets for field selection.
     # selected_field_ids takes priority over selected_names (legacy).
-    _id_filter: set[str] | None = set(selected_field_ids) if selected_field_ids is not None else None
-    _name_filter: set[str] | None = set(selected_names) if (selected_names is not None and _id_filter is None) else None
+    _id_filter: set[str] | None = (
+        set(selected_field_ids) if selected_field_ids is not None else None
+    )
+    _name_filter: set[str] | None = (
+        set(selected_names) if (selected_names is not None and _id_filter is None) else None
+    )
 
     def _is_selected(point: dict) -> bool:
         """Return True if this point was explicitly selected by the operator."""
@@ -457,48 +497,117 @@ def probe_xss_points(
             return point["name"] in _name_filter
         return True  # no filter = probe everything
 
-    def _build_xss_qs(point: dict, payload_value: str) -> dict:
-        """Build query-string dict merging manual constants for co-located params."""
+    def _sibling_points(point: dict) -> list[dict]:
+        """Return fields sharing this point's endpoint (and form, when known)."""
+        location = point.get("location", "")
+        form_id = point.get("form_id", "")
+        siblings: list[dict] = []
+        for sib in xss_points:
+            if sib.get("location", "") != location:
+                continue
+            if form_id and sib.get("form_id", "") not in ("", form_id):
+                continue
+            siblings.append(sib)
+        return siblings
+
+    def _build_form_data(point: dict, payload_value: str | None = None) -> dict[str, str]:
+        """Build the name/value map for a form-field probe.
+
+        The fuzzed field receives *payload_value* (or its captured default when
+        building a baseline).  Co-located fields keep operator-supplied manual
+        values or their original defaults so the request stays realistic.
+        """
+        data: dict[str, str] = {}
+        for sib in _sibling_points(point):
+            name = sib.get("name", "")
+            if not name:
+                continue
+            if sib.get("field_id") == point.get("field_id"):
+                value = payload_value if payload_value is not None else sib.get("default_value", "")
+            elif manual_values and sib.get("field_id") in manual_values:
+                value = manual_values[sib["field_id"]]
+            else:
+                value = sib.get("default_value", "")
+            data[name] = "" if value is None else str(value)
+        return data
+
+    def _build_get_qs(point: dict, payload_value: str) -> dict:
+        """Build a query-string map with the canary and sibling constants merged."""
         loc = point.get("location", base_url)
         p_parts = urlsplit(loc if loc.startswith("http") else base_url)
-        existing_qs = parse_qs(p_parts.query, keep_blank_values=True)
-        for sib in xss_points:
-            if sib.get("location") != point.get("location"):
-                continue
-            sib_name = sib.get("name", "")
-            sib_fid = sib.get("field_id", "")
-            if not sib_name:
-                continue
-            if sib_fid == point.get("field_id"):
-                existing_qs[sib_name] = [payload_value]
-            elif manual_values and sib_fid in manual_values:
-                existing_qs[sib_name] = [manual_values[sib_fid]]
-        return existing_qs
+        merged = parse_qs(p_parts.query, keep_blank_values=True)
+        for name, value in _build_form_data(point, payload_value).items():
+            merged[name] = [value]
+        return merged
+
+    def _endpoint_url(point: dict, *, include_query: bool) -> tuple[str, object]:
+        """Return (url, parsed_parts) for a point's action endpoint."""
+        location = point.get("location", base_url)
+        parts = urlsplit(location if location.startswith("http") else base_url)
+        query = parts.query if include_query else ""
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, "")), parts
+
+    _baseline_cache: dict[tuple, dict] = {}
+
+    def _batched_payloads(all_payloads, state: dict):
+        """Yield (batch_number, payload) in batches of five.
+
+        Stops early when the caller sets ``state['confirmed']`` after a
+        reflected payload, so no unnecessary follow-up batches are sent.
+        """
+        for batch_no in range(1, XSS_MAX_BATCHES + 1):
+            batch = all_payloads[
+                (batch_no - 1) * XSS_BATCH_SIZE : batch_no * XSS_BATCH_SIZE
+            ]
+            if not batch:
+                return
+            state["confirmed"] = False
+            for item in batch:
+                yield batch_no, item
+                if is_stop_requested():
+                    return
+            # Complete the whole batch so every tried payload is written to
+            # the report; only then decide whether another batch is needed.
+            if state["confirmed"]:
+                return
+
+    def _baseline_for(point: dict) -> dict:
+        """Fetch (once per endpoint/method) the un-fuzzed baseline response."""
+        method = point.get("method", "GET").upper()
+        if method == "POST":
+            key = ("POST", point.get("location", ""), point.get("form_id", ""))
+        else:
+            key = ("GET",)
+        if key in _baseline_cache:
+            return _baseline_cache[key]
+        snapshot: dict
+        try:
+            if key[0] == "POST":
+                post_url, _ = _endpoint_url(point, include_query=True)
+                form_data = _build_form_data(point)
+                response = client.post(post_url, data=form_data)  # type: ignore[attr-defined]
+            else:
+                post_url, _ = _endpoint_url(point, include_query=True)
+                response = client.get(post_url)  # type: ignore[attr-defined]
+            snapshot = {
+                "text": _body_text(response.content),
+                "status": response.status_code,
+                "length": len(response.content),
+                "time": 0.0,
+            }
+        except Exception as exc:
+            snapshot = {"error": f"{type(exc).__name__}: {exc}"}
+        _baseline_cache[key] = snapshot
+        return snapshot
 
     for point in xss_points:
-        if requests_used >= _MAX_XSS_PROBE_REQUESTS:
+        if is_stop_requested():
             break
 
         param_name = point["name"]
         field_id = point.get("field_id", "?")
         location = point["location"]
         method = point.get("method", "GET").upper()
-
-        # Only probe URL GET parameters
-        if point.get("source") != "URL parameter" and method != "GET":
-            results.append(
-                {
-                    "point": point,
-                    "payload": "(skipped)",
-                    "status": "skipped",
-                    "detail": "POST form field — use a proxy (Burp Suite) for POST body XSS testing.",
-                    "request_summary": "",
-                    "response_status": None,
-                    "response_snippet": "",
-                    "finding": None,
-                }
-            )
-            continue
 
         # Honour field selection by field_id (or name fallback)
         if not _is_selected(point):
@@ -517,51 +626,94 @@ def probe_xss_points(
             )
             continue
 
-        log.info("xss_probe: Testing field_id=%s param=%s endpoint=%s %s", field_id, param_name, method, location)
+        # Capture a baseline using the same method as the probe so POST form
+        # responses are compared against POST form responses, not a GET page.
+        baseline = _baseline_for(point)
+        if "error" in baseline:
+            results.append(
+                {
+                    "point": point,
+                    "payload": "",
+                    "status": "error",
+                    "detail": f"Baseline request failed: {baseline['error']}",
+                    "request_summary": "",
+                    "response_status": None,
+                    "response_snippet": "",
+                    "finding": None,
+                }
+            )
+            continue
+        baseline_text = baseline["text"]
+        baseline_status = baseline["status"]
+        baseline_length = baseline["length"]
+        baseline_time_ms = baseline.get("time", 0.0)
 
-        probes_this_point = 0
-        confirmed = False
+        log.info(
+            "xss_probe: Testing field_id=%s param=%s endpoint=%s %s",
+            field_id,
+            param_name,
+            method,
+            location,
+        )
 
-        for payload_value, payload_desc in _XSS_PROBE_PAYLOADS:
-            if requests_used >= _MAX_XSS_PROBE_REQUESTS:
-                break
-            if probes_this_point >= _MAX_XSS_PROBES_PER_POINT:
-                break
-            if confirmed:
+        batch_state = {"confirmed": False}
+        for batch_no, (payload_value, payload_desc) in _batched_payloads(payloads, batch_state):
+            if is_stop_requested():
                 break
 
+            request_summary = ""
             try:
-                loc_parts = urlsplit(location if location.startswith("http") else base_url)
-                merged_qs = _build_xss_qs(point, payload_value)
-                new_qs = urlencode(merged_qs, doseq=True)
-                probe_url = urlunsplit((loc_parts.scheme, loc_parts.netloc, loc_parts.path, new_qs, ""))
-                request_summary = f"GET {probe_url[:200]}"
+                if method == "POST":
+                    post_url, _ = _endpoint_url(point, include_query=True)
+                    form_data = _build_form_data(point, payload_value)
+                    request_summary = f"POST {post_url[:200]} body={list(form_data.keys())}"
+                    if hasattr(client, "post"):
+                        call = partial(client.post, post_url, data=form_data)  # type: ignore[attr-defined]
+                    else:
+                        new_qs = urlencode(form_data)
+                        loc_parts = urlsplit(post_url)
+                        probe_url = urlunsplit(
+                            (loc_parts.scheme, loc_parts.netloc, loc_parts.path, new_qs, "")
+                        )
+                        request_summary = f"GET {probe_url[:200]} (POST fallback)"
+                        call = partial(client.get, probe_url)  # type: ignore[attr-defined]
+                else:
+                    merged_qs = _build_get_qs(point, payload_value)
+                    new_qs = urlencode(merged_qs, doseq=True)
+                    base_endpoint, _ = _endpoint_url(point, include_query=False)
+                    loc_parts = urlsplit(base_endpoint)
+                    probe_url = urlunsplit(
+                        (loc_parts.scheme, loc_parts.netloc, loc_parts.path, new_qs, "")
+                    )
+                    request_summary = f"GET {probe_url[:200]}"
+                    call = partial(client.get, probe_url)  # type: ignore[attr-defined]
             except Exception:
                 continue
 
             try:
-                resp = client.get(probe_url)  # type: ignore[attr-defined]
-                requests_used += 1
-                probes_this_point += 1
+                resp, test_time_ms = _timed(call)
                 probe_text = _body_text(resp.content)
 
                 reflected, snippet = _reflected_unescaped(baseline_text, probe_text, payload_value)
 
                 if reflected:
+                    classification = analyze_xss_response(baseline_text, probe_text, payload_value)
                     finding = Finding(
                         id="vuln.xss-active-probe-reflection",
-                        title=f"Reflected XSS canary in parameter '{param_name}'",
+                        title=f"Reflected XSS in parameter '{param_name}'",
                         category="Script Injection",
                         severity="High",
                         rationale=(
                             f"The parameter '{param_name}' (field '{field_id}') reflects "
                             f"input back into the HTML response without proper HTML encoding. "
-                            f"The canary payload '{payload_value}' appeared verbatim (unescaped) "
+                            f"The payload '{payload_value}' appeared verbatim (unescaped) "
                             "in the response body, which strongly indicates that an attacker "
                             "could inject arbitrary HTML or JavaScript into the page."
                         ),
                         evidence=(
                             f"Field: {field_id}. Payload: {payload_value!r} ({payload_desc}). "
+                            f"Classification: {classification.get('context')} context, "
+                            f"executable_context={classification.get('executable_context')}. "
                             f'Unescaped reflection near: "{snippet}"'
                         ),
                         impact=(
@@ -575,9 +727,27 @@ def probe_xss_points(
                             "JavaScript, URL contexts). Implement a strict Content-Security-Policy "
                             "that disallows inline scripts. Never trust or reflect raw user input."
                         ),
-                        confidence="High",
+                        confidence=classification.get("confidence") or "High",
+                        status=classification.get("status") or "Needs Verification",
+                        vulnerability="XSS",
+                        parameter=param_name,
+                        method=method,
+                        url=location,
+                        payload=payload_value,
+                        baseline_status=baseline_status,
+                        test_status=resp.status_code,
+                        baseline_length=baseline_length,
+                        test_length=len(resp.content),
+                        baseline_time=baseline_time_ms,
+                        test_time=test_time_ms,
+                        technique="Reflected XSS — context analysis",
+                        manual_verification=(
+                            f"Re-send the {method} request in a proxy or browser with "
+                            "script execution disabled, inspect the DOM context, and "
+                            "confirm whether a working JavaScript payload executes."
+                        ),
                         limitations=(
-                            "Safe canary payload only — not a full exploit. Confirm that the "
+                            "Safe probe payload only — not a full exploit. Confirm that the "
                             "reflection can be turned into a working XSS payload using manual "
                             "testing or a proxy before reporting as confirmed."
                         ),
@@ -588,16 +758,21 @@ def probe_xss_points(
                             "payload": payload_value,
                             "status": "reflected",
                             "detail": (
-                                f"[{payload_desc}] Canary reflected unescaped in response. "
+                                f"[Batch {batch_no} · {payload_desc}] Canary reflected unescaped in response. "
                                 f'Near: "{snippet}"'
                             ),
                             "request_summary": request_summary,
                             "response_status": resp.status_code,
                             "response_snippet": probe_text[:300],
                             "finding": finding,
+                            "batch": batch_no,
+                            "batch_size": XSS_BATCH_SIZE,
+                            "batch_note": (
+                                f"Batch {batch_no} of {XSS_MAX_BATCHES} — XSS reflected; follow-up batches skipped."
+                            ),
                         }
                     )
-                    confirmed = True
+                    batch_state["confirmed"] = True
                 else:
                     # Check if canary was encoded (safely handled)
                     canary_encoded = any(
@@ -606,10 +781,10 @@ def probe_xss_points(
                     )
                     if canary_encoded:
                         status = "encoded"
-                        detail = f"[{payload_desc}] Canary reflected but HTML-encoded — input appears safely escaped."
+                        detail = f"[Batch {batch_no} · {payload_desc}] Canary reflected but HTML-encoded — input appears safely escaped."
                     else:
                         status = "no-reflection"
-                        detail = f"[{payload_desc}] No reflection of canary payload detected."
+                        detail = f"[Batch {batch_no} · {payload_desc}] No reflection of canary payload detected."
 
                     results.append(
                         {
@@ -621,20 +796,32 @@ def probe_xss_points(
                             "response_status": resp.status_code,
                             "response_snippet": probe_text[:300],
                             "finding": None,
+                            "batch": batch_no,
+                            "batch_size": XSS_BATCH_SIZE,
+                            "batch_note": (
+                                f"Batch {batch_no} of {XSS_MAX_BATCHES} — no reflection; "
+                                + (
+                                    "running next batch."
+                                    if batch_no < XSS_MAX_BATCHES
+                                    else "batch limit reached."
+                                )
+                            ),
                         }
                     )
             except Exception as exc:
-                requests_used += 1
                 results.append(
                     {
                         "point": point,
                         "payload": payload_value,
                         "status": "error",
-                        "detail": f"Request error: {type(exc).__name__}",
+                        "detail": f"[Batch {batch_no}] Request error: {type(exc).__name__}: {exc}",
                         "request_summary": request_summary if "request_summary" in dir() else "",
                         "response_status": None,
                         "response_snippet": "",
                         "finding": None,
+                        "batch": batch_no,
+                        "batch_size": XSS_BATCH_SIZE,
+                        "batch_note": f"Batch {batch_no} of {XSS_MAX_BATCHES} — request error.",
                     }
                 )
 

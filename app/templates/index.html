@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VulnSight — Web Security Assessment</title>
+  <link rel="icon" href="data:,">
   <meta name="description" content="Local, low-impact web application security assessment toolkit for authorized targets.">
-  <link rel="stylesheet" href="/static/style.css?v=5">
+  <link rel="stylesheet" href="/static/style.css?v=24">
 </head>
 <body>
   <header class="appbar">
@@ -21,12 +22,13 @@
 
 <main>
   <div class="workspace">
+   <aside class="sidebar" aria-label="Assessment controls">
     <section class="panel" id="scan-panel">
       <div class="panel-kicker">Target</div>
       <h2>New assessment</h2>
       <p class="muted">One URL per run. Confirm authorization before scanning.</p>
 
-      <form id="scan-form" novalidate>
+      <form id="scan-form" novalidate autocomplete="off">
         <label for="url">URL</label>
         <div class="input-row">
           <input
@@ -50,19 +52,25 @@
             <input id="local-lab" type="checkbox">
             Local lab mode (loopback only)
           </label>
-          <label class="check">
-            <input id="paths" type="checkbox" checked>
-            Check robots.txt and sitemap.xml
+          <label class="check" title="SSRF and public-path checks are excluded from the quick assessment so it always stays fast.">
+            <input id="deep-checks" type="checkbox" disabled>
+            Deep checks
+            <span class="option-tag">not in quick run</span>
           </label>
-          <label class="check" title="Sends safe quote-break payloads to URL parameters and reports SQL errors triggered. Does NOT send POST bodies, execute destructive payloads, or follow redirects.">
-            <input id="active-sqli" type="checkbox">
-            Active SQL injection probe
-            <span class="option-tag">GET · safe payloads</span>
+          <label class="check" title="Bounded SQLi probes run from the dashboard after field discovery, not during the quick assessment.">
+            <input id="active-sqli" type="checkbox" disabled>
+            Active SQLi probe
+            <span class="option-tag">dashboard only</span>
           </label>
           <label class="check" title="Renders the page with a headless Chromium browser (Playwright) so JavaScript-injected forms and fields are captured. Requires 'playwright install chromium'.">
             <input id="use-browser" type="checkbox">
             Use headless browser for field discovery
             <span class="option-tag">JS · Playwright</span>
+          </label>
+          <label class="check" title="Off by default. Save this assessment, its field selectors and report links to local history.">
+            <input id="store-scan" type="checkbox">
+            Save assessment to history
+            <span class="option-tag">optional</span>
           </label>
         </div>
 
@@ -77,8 +85,13 @@
             <span id="crawl-label">🔍 Discover Fields</span>
             <span id="crawl-spinner" class="spinner" hidden aria-hidden="true"></span>
           </button>
+          <button id="stop-btn" type="button" class="btn-ghost" hidden>Stop</button>
         </div>
         <p id="status" class="status-msg" role="status" aria-live="polite"></p>
+        <div id="scan-progress" class="scan-progress" hidden aria-live="polite">
+          <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+          <p id="progress-label" class="muted">Preparing…</p>
+        </div>
       </form>
 
       <!-- Crawl-only results panel: shown when "Discover Fields" is used -->
@@ -92,13 +105,38 @@
       </div>
     </section>
 
+    <section class="panel" id="payload-panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-kicker">Payload library</div>
+          <h2>Payload management</h2>
+        </div>
+        <button type="button" class="btn-ghost" id="payload-reload">↻ Reload from disk</button>
+      </div>
+      <p class="muted">
+        Payloads are loaded from <code>payload/</code> (curated), <code>payods/</code> (dynamic) and <code>PayloadsAllTheThings/</code> (research corpus).
+        Add, remove or edit the text files without changing Python code or restarting the app.
+      </p>
+      <div id="payload-stats" class="payload-stats">Loading payload statistics…</div>
+      <div class="payload-categories">
+        <div>
+          <h3>SQL injection categories</h3>
+          <div id="sqli-category-list" class="category-list"></div>
+        </div>
+        <div>
+          <h3>XSS categories</h3>
+          <div id="xss-category-list" class="category-list"></div>
+        </div>
+      </div>
+    </section>
+
     <section class="panel" id="history-panel">
       <div class="panel-head">
         <div>
           <div class="panel-kicker">History</div>
           <h2>Recent assessments</h2>
         </div>
-        <button type="button" class="btn-ghost" id="clear-history">Clear</button>
+        <button type="button" class="btn-ghost" id="clear-history" title="Permanently deletes all stored assessments and field selectors">Clear history</button>
       </div>
       <div id="history">
         {% for item in history %}
@@ -110,18 +148,31 @@
             <small>{{ item.timestamp_utc }}</small>
           </a>
         {% else %}
-          <p class="muted empty-state">No stored assessments.</p>
+          <p class="muted empty-state">No stored assessments yet. Quick assessments stay in this browser session unless you choose Save to history.</p>
         {% endfor %}
       </div>
     </section>
-  </div>
+   </aside>
 
-  <section id="result" hidden aria-live="polite"></section>
+   <div class="content-column">
+     <section class="panel dashboard-empty" aria-label="Getting started">
+       <div class="panel-kicker">Workspace</div>
+       <h2>Ready for an assessment</h2>
+       <p class="muted">Configure a target in the sidebar, then run a scan. Findings, injection points and probe results appear here.</p>
+       <div class="empty-hints">
+         <span class="stat-pill">Authorized targets only</span>
+         <span class="stat-pill">Read-only checks</span>
+         <span class="stat-pill">Manual verification required</span>
+       </div>
+     </section>
+     <section id="result" hidden aria-live="polite"></section>
+   </div>
+  </div>
 
   <footer>
     Limited automated assessment. Severity is an estimate — validate findings manually. Authorized use only.
   </footer>
 </main>
-<script src="/static/app.js?v=5" defer></script>
+<script src="/static/app.js?v=24" defer></script>
 </body>
 </html>

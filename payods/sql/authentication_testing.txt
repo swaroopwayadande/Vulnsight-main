@@ -1,0 +1,4 @@
+# Authentication-related SQL injection test probes (authorized manual review)
+admin'--
+' OR '1'='1' --
+' OR username='admin' --

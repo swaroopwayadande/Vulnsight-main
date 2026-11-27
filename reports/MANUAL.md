@@ -65,7 +65,7 @@ VulnSight is a **local, Python-based web security scanner** designed to assess a
 ## 2. Architecture
 
 ```
-Vulnsight/
+vulnviaopencode/
 ├── app/
 │   ├── main.py                  # FastAPI routes + request models
 │   ├── database.py              # SQLite-backed scan history (SQLAlchemy)
@@ -149,7 +149,7 @@ database.save_scan()  -> SQLite
 ### Step 1 — Clone or navigate to the project
 
 ```bash
-cd /home/swaroop/Vulnsight
+cd /home/swaroop/vulnviaopencode
 ```
 
 ### Step 2 — Create virtual environment
@@ -393,7 +393,7 @@ Each point is classified by risk:
 | `''` | Double single quote — tests escaping |
 | `1 OR 1=1--` | Boolean tautology with comment |
 
-**Limits**: Max 20 total probe requests, max 3 payloads per parameter.
+**Limits**: Every resolved payload is sent to every selected parameter; no per-parameter cap or request throttle. The stop control remains active.
 
 **Finding raised**: Severity High, Confidence High.
 
@@ -544,7 +544,7 @@ Checks every `Set-Cookie` header for:
 ## 9. Running Tests
 
 ```bash
-cd /home/swaroop/Vulnsight
+cd /home/swaroop/vulnviaopencode
 source .venv/bin/activate
 
 # Full suite

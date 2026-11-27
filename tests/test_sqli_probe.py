@@ -116,6 +116,24 @@ class TestProbeInjectionPoints:
         # Baseline GET + at least 1 POST probe request
         assert len(client.requests) >= 2
 
+    def test_get_form_point_is_probed_as_get_query(self):
+        """A GET form field must use the query string, not a POST body."""
+        client = _MockClient({}, default_body=b"clean")
+        point = self._form_point()
+        point["field_id"] = "F001"
+        point["method"] = "GET"
+        point["location"] = "https://example.test/search"
+        results = probe_injection_points(
+            injection_points=[point],
+            client=client,
+            base_url=self.BASE_URL,
+            payloads=[("'", "quote")],
+        )
+
+        assert "skipped" not in {r["status"] for r in results}
+        assert client.post_requests == []
+        assert "search=%27" in client.requests[-1]
+
     def test_no_sql_error_returns_no_change(self):
         client = _MockClient({}, default_body=b"<html>Clean page</html>")
         results = probe_injection_points(
@@ -154,19 +172,21 @@ class TestProbeInjectionPoints:
         assert triggered[0]["finding"].id == "vuln.sql-injection-active-probe"
         assert triggered[0]["finding"].severity == "High"
 
-    def test_request_budget_respected(self):
-        """Active probe should not exceed _MAX_PROBE_REQUESTS total."""
-        from app.scanner.sql_injection import _MAX_PROBE_REQUESTS
-
-        points = [self._url_param_point(f"param{i}") for i in range(20)]
+    def test_all_payloads_are_sent_for_every_point(self):
+        """Every supplied payload is sent to every selected point, with no cap."""
+        points = [self._url_param_point(f"param{i}") for i in range(3)]
+        payloads = [("'", "quote"), ("1 AND 1=2--", "boolean false")]
         client = _MockClient({}, default_body=b"clean")
-        probe_injection_points(
+        results = probe_injection_points(
             injection_points=points,
             client=client,
             base_url=self.BASE_URL,
+            payloads=payloads,
         )
-        # baseline + probe requests combined must not exceed budget + 1
-        assert len(client.requests) <= _MAX_PROBE_REQUESTS + 1
+
+        assert len(results) == len(points) * len(payloads)
+        # baseline GET + one request per payload per point
+        assert len(client.requests) == 1 + len(points) * len(payloads)
 
     def test_baseline_error_stops_at_empty_points(self):
         results = probe_injection_points(
@@ -270,11 +290,12 @@ class TestProbeTimeBased:
     and _measure_baseline to control the baseline measurement.
     """
 
-    def _point(self, name: str = "id", source: str = "URL parameter") -> dict:
+    def _point(self, name: str = "id", source: str = "URL parameter", method: str = "GET") -> dict:
         return {
             "name": name,
             "location": "http://example.test/page?id=1",
             "source": source,
+            "method": method,
             "risk": "High",
             "note": "",
         }
@@ -339,7 +360,7 @@ class TestProbeTimeBased:
         monkeypatch.setattr(sql_injection, "_measure_baseline", lambda client, url: 100.0)
 
         results = sql_injection.probe_time_based(
-            [self._point(source="Form field")],
+            [self._point(source="Form field", method="POST")],
             client=object(),
             base_url="http://example.test/page",
         )

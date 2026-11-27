@@ -8,3 +8,8 @@ data/*.db
 reports/generated/
 reports/*.json
 reports/*.html
+
+# Local portfolio artifacts and the nested third-party payload research repo
+# are not part of the VulnSight application source.
+Linkedin/
+PayloadsAllTheThings/

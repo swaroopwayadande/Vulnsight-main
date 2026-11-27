@@ -1,0 +1,5 @@
+# Curated baseline boolean-based SQL injection probes
+1 AND 1=1--
+1 AND 1=2--
+' AND '1'='1' --
+' AND '1'='2' --

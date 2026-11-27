@@ -21,6 +21,9 @@
       .badge-triggered { background: #c81e4a; }
       .badge-nochange { background: #6b7c8d; }
       .badge-skipped { background: #8a97a6; }
+      .table-wrap { overflow-x: auto; max-width: 100%; }
+      .usage-grid { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
+      .usage-grid span { min-width: 0; overflow-wrap: anywhere; }
       @media print { body { max-width: none; background: white; color: #111; } header, article, section { background: white; border-color: #ccc; break-inside: avoid; } small, .muted { color: #444; } code { background: #f0f0f0; color: #1a1a8c; border-color: #ccc; } td { border-top-color: #ddd; } }
     </style>
   </head>
@@ -45,6 +48,37 @@
       </ul>
     </section>
 
+    {% set usage = report.payload_usage | default({}, true) %}
+    {% set totals = usage.get('totals', {}) %}
+    {% set scan_usage = usage.get('scan', {}) %}
+    {% set session_usage = usage.get('session', {}) %}
+    {% set vulns = report.vulnerabilities | default({}, true) %}
+    <section aria-labelledby="usage-title">
+      <h2 id="usage-title">Payload usage &amp; detected vulnerabilities</h2>
+      <div class="usage-grid">
+        <span><strong>Payloads sent in this assessment:</strong> {{ report.payloads_used | default(0, true) }}</span>
+        <span><strong>All payloads sent this session:</strong> {{ totals.get('used', 0) }} / {{ totals.get('total', 0) }}</span>
+        <span><strong>SQL Injection findings:</strong> {{ vulns['SQL Injection'] | default(0, true) }}</span>
+        <span><strong>XSS findings:</strong> {{ vulns['XSS'] | default(0, true) }}</span>
+      </div>
+      <table>
+        <thead><tr><th>Payload type</th><th>Used in this assessment</th><th>Session total used</th><th>Available in library</th></tr></thead>
+        <tbody>
+          {% for key, label in [('sqli', 'SQL injection'), ('xss', 'XSS')] %}
+          {% set scan_row = scan_usage.get(key, {}) %}
+          {% set session_row = session_usage.get(key, {}) %}
+          <tr>
+            <td>{{ label }}</td>
+            <td>{{ scan_row.get('used', 0) }} / {{ scan_row.get('total', 0) }}</td>
+            <td>{{ session_row.get('used', 0) }} / {{ session_row.get('total', 0) }}</td>
+            <td>{{ session_row.get('total', 0) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <p class="muted">Counts update as scans and targeted probes run; they include only payloads actually sent, never skipped fields.</p>
+    </section>
+
     <section aria-labelledby="checks-title">
       <h2 id="checks-title">Checks performed</h2>
       <ul>{% for check in report.checks_performed %}<li>{{ check }}</li>{% endfor %}</ul>
@@ -64,11 +98,34 @@
       <article>
         <h3>{{ finding.title }}</h3>
         <p class="severity">{{ finding.severity }} · {{ finding.category }} · {{ finding.id }}</p>
+        <p>
+          Confidence: <strong>{{ finding.confidence }}</strong> ·
+          Status: <strong>{{ finding.status }}</strong>
+          {% if finding.vulnerability %} · Vulnerability: {{ finding.vulnerability }}{% endif %}
+          {% if finding.technique %} · Technique: {{ finding.technique }}{% endif %}
+        </p>
         <p>{{ finding.rationale }}</p>
         <p><strong>Evidence:</strong> {{ finding.evidence }}</p>
+        {% if finding.url or finding.parameter %}
+        <p><strong>Location:</strong>
+          {{ finding.method or 'GET' }} {{ finding.url or '—' }}
+          {% if finding.parameter %} · parameter <code>{{ finding.parameter }}</code>{% endif %}
+          {% if finding.payload %} · payload <code>{{ finding.payload }}</code>{% endif %}
+        </p>
+        {% endif %}
+        {% if finding.baseline_status is not none or finding.test_status is not none %}
+        <p><strong>Baseline vs test:</strong>
+          status {{ finding.baseline_status }} → {{ finding.test_status }},
+          length {{ finding.baseline_length }} → {{ finding.test_length }},
+          time {{ finding.baseline_time }} ms → {{ finding.test_time }} ms
+        </p>
+        {% endif %}
         <p><strong>Impact:</strong> {{ finding.impact }}</p>
         <p><strong>Remediation:</strong> {{ finding.remediation }}</p>
-        <small>Confidence: {{ finding.confidence }}. {{ finding.limitations }}</small>
+        {% if finding.manual_verification %}
+        <p><strong>Manual verification:</strong> {{ finding.manual_verification }}</p>
+        {% endif %}
+        <small>{{ finding.limitations }}</small>
       </article>
       {% else %}<p>No findings were produced by the selected checks.</p>{% endfor %}
     </section>
@@ -98,18 +155,21 @@
     {% if report.sqli_probe_results %}
     <section aria-labelledby="probes-title">
       <h2 id="probes-title">Active SQL Injection Probe Results</h2>
-      <p class="muted">Safe payloads were sent to URL GET parameters. "Triggered" means a new SQL error pattern appeared compared to the baseline response.</p>
+      <p class="muted">Safe payloads were sent to GET parameters and POST form fields using a method-matched baseline. "Triggered" means a new SQL error pattern appeared compared to that baseline.</p>
+      <div class="table-wrap">
       <table>
-        <thead><tr><th>Result</th><th>Parameter</th><th>Payload</th><th>Detail</th></tr></thead>
+        <thead><tr><th>Result</th><th>Method</th><th>Parameter</th><th>Payload</th><th>Detail</th></tr></thead>
         <tbody>
           {% for probe in report.sqli_probe_results %}
           <tr>
             <td>
               {% if probe.status == 'triggered' %}<span class="badge badge-triggered">Triggered</span>
+              {% elif probe.status == 'requires-verification' %}<span class="badge badge-low">Verify</span>
               {% elif probe.status == 'no-change' %}<span class="badge badge-nochange">No change</span>
               {% elif probe.status == 'skipped' %}<span class="badge badge-skipped">Skipped</span>
               {% else %}<span class="badge badge-skipped">{{ probe.status }}</span>{% endif %}
             </td>
+            <td>{{ probe.point.method if probe.point else '—' }}</td>
             <td><code>{{ probe.point.name if probe.point else "—" }}</code></td>
             <td><code>{{ probe.payload }}</code></td>
             <td>{{ probe.detail }}</td>
@@ -117,6 +177,37 @@
           {% endfor %}
         </tbody>
       </table>
+      </div>
+    </section>
+    {% endif %}
+
+    {% if report.xss_probe_results %}
+    <section aria-labelledby="xss-probes-title">
+      <h2 id="xss-probes-title">Active XSS Probe Results</h2>
+      <p class="muted">XSS probing uses a 1-to-1 batch approach: the first 5 safe payloads are always tried and recorded. If none reflects, the next batch of 5 runs automatically (maximum 3 batches). "Reflected" means the payload appeared unescaped in the response; confirm execution manually in the documented context.</p>
+      <div class="table-wrap">
+      <table>
+        <thead><tr><th>Batch</th><th>Result</th><th>Method</th><th>Parameter</th><th>Payload tried</th><th>Detail</th><th>Request</th></tr></thead>
+        <tbody>
+          {% for probe in report.xss_probe_results %}
+          <tr>
+            <td><strong>{{ probe.batch | default('—', true) }}</strong></td>
+            <td>
+              {% if probe.status == 'reflected' %}<span class="badge badge-triggered">Reflected — worked</span>
+              {% elif probe.status == 'encoded' %}<span class="badge badge-low">Encoded</span>
+              {% elif probe.status == 'no-reflection' %}<span class="badge badge-nochange">No reflection</span>
+              {% else %}<span class="badge badge-skipped">{{ probe.status }}</span>{% endif %}
+            </td>
+            <td>{{ probe.point.method if probe.point else '—' }}</td>
+            <td><code>{{ probe.point.name if probe.point else "—" }}</code></td>
+            <td><code>{{ probe.payload }}</code></td>
+            <td>{{ probe.detail }}</td>
+            <td>{{ probe.request_summary }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      </div>
     </section>
     {% endif %}
 

@@ -292,7 +292,7 @@ Write a complete README that includes:
 For Linux/macOS, document commands such as:
 
 ```bash
-cd vulnsight
+cd vulnviaopencode
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip

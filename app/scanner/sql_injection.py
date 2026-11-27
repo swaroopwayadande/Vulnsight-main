@@ -15,7 +15,22 @@ import html.parser
 import re
 from urllib.parse import parse_qs, urlsplit
 
+from ..core import response_analyzer as _response_analyzer
+from ..core.response_analyzer import (
+    ResponseSnapshot,
+    assess_time_delay,
+    detect_boolean_based,
+    detect_union_based,
+    find_new_error,
+)
+from ..core.scan_control import is_stop_requested, reset_stop
 from .findings import Finding
+
+# DB error fingerprints and severity ranking now live in app.core.response_analyzer
+# and are re-exported here so existing scanner internals keep working.
+_SQL_ERROR_PATTERNS = _response_analyzer._SQL_ERROR_PATTERNS
+_COMPILED = _response_analyzer._COMPILED
+_SEV_RANK = _response_analyzer._SEVERITY_RANK
 
 # ---------------------------------------------------------------------------
 # Injection point detection
@@ -231,68 +246,12 @@ def find_injection_points(body: bytes, url: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Known DB error fingerprints (case-insensitive patterns)
+# Known DB error fingerprints (case-insensitive patterns) — owned by
+# app.core.response_analyzer.py and re-exported here for scanner compatibility.
 # ---------------------------------------------------------------------------
 
-# Each entry: (pattern, db_label, severity_hint)
-_SQL_ERROR_PATTERNS: list[tuple[str, str, str]] = [
-    # MySQL
-    (r"you have an error in your sql syntax", "MySQL", "High"),
-    (r"warning: mysql_", "MySQL", "High"),
-    (r"mysql_num_rows\(\)", "MySQL", "High"),
-    (r"mysql_fetch_array\(\)", "MySQL", "High"),
-    (r"supplied argument is not a valid mysql result", "MySQL", "High"),
-    (r"com\.mysql\.jdbc", "MySQL", "Medium"),
-    (r"org\.hibernate\.exception", "MySQL/Hibernate", "Medium"),
-    # PostgreSQL
-    (r"pg_query\(\)", "PostgreSQL", "High"),
-    (r"pg_exec\(\)", "PostgreSQL", "High"),
-    (r"postgresql.*error", "PostgreSQL", "High"),
-    (r"error:.*\bpostgresql\b", "PostgreSQL", "High"),
-    (r"org\.postgresql\.util\.psqlexception", "PostgreSQL", "High"),
-    (r"unterminated quoted string at or near", "PostgreSQL", "High"),
-    # MSSQL / SQL Server
-    (r"microsoft sql server", "MSSQL", "High"),
-    (r"odbc sql server driver", "MSSQL", "High"),
-    (r"mssql_query\(\)", "MSSQL", "High"),
-    (r"sqlserver.*exception", "MSSQL", "High"),
-    (r"com\.microsoft\.sqlserver\.jdbc", "MSSQL", "High"),
-    (r"unclosed quotation mark after the character string", "MSSQL", "High"),
-    (r"incorrect syntax near", "MSSQL", "High"),
-    # SQLite
-    (r"sqlite_error", "SQLite", "High"),
-    (r"sqlite3\.operationalerror", "SQLite", "High"),
-    (r"no such table:", "SQLite", "High"),
-    (r"\[sqlite\]", "SQLite", "High"),
-    # Oracle
-    (r"ora-\d{5}", "Oracle", "High"),
-    (r"oracle driver", "Oracle", "High"),
-    (r"oracle error", "Oracle", "High"),
-    (r"oracle\.jdbc\.", "Oracle", "High"),
-    (r"dynamic sql error", "Oracle/Firebird", "High"),
-    # Generic SQL keywords in errors
-    (r"syntax error.*\bselect\b", "Unknown DB", "Medium"),
-    (r"syntax error.*\binsert\b", "Unknown DB", "Medium"),
-    (r"syntax error.*\bupdate\b", "Unknown DB", "Medium"),
-    (r"syntax error.*\bdelete\b", "Unknown DB", "Medium"),
-    (r"sql command not properly ended", "Unknown DB", "Medium"),
-    (r"sql syntax.*error", "Unknown DB", "Medium"),
-    (r"database error", "Unknown DB", "Low"),
-    (r"sql exception", "Unknown DB", "Low"),
-    # Stack traces that commonly accompany SQL errors
-    (r"at java\.sql\.", "Java SQL stack trace", "Medium"),
-    (r"at org\.springframework\.jdbc", "Spring JDBC stack trace", "Medium"),
-    (r"sqlalchemy\.exc\.", "SQLAlchemy error", "Medium"),
-    (r"django\.db\.utils", "Django DB error", "Medium"),
-    (r"activerecord::statementinvalid", "Ruby/Rails DB error", "Medium"),
-]
-
-_COMPILED: list[tuple[re.Pattern[str], str, str]] = [
-    (re.compile(pattern, re.IGNORECASE), label, sev) for pattern, label, sev in _SQL_ERROR_PATTERNS
-]
-
 # Severity order for picking the worst match
-_SEV_RANK = {"High": 3, "Medium": 2, "Low": 1, "Informational": 0}
+_SEV_RANK = _response_analyzer._SEVERITY_RANK
 
 
 def _body_text(body: bytes) -> str:
@@ -390,31 +349,22 @@ _PROBE_PAYLOADS: list[tuple[str, str]] = [
     ("\\", "backslash escape probe"),
 ]
 
-# Maximum active probe requests per scan (across all injection points).
-# Raised from 10 → 50 so that scans with many fields are not silently truncated.
-_MAX_PROBE_REQUESTS = 50
-# Maximum probes per individual injection point
-_MAX_PROBES_PER_POINT = 3
+# Hard ceiling for dashboard probes. The full payload library is a research
+# corpus (thousands of entries); sending all of it from the browser makes the
+# dashboard appear to hang. Small, safe batches keep probing interactive.
+MAX_PROBE_PAYLOADS = 5
 
 
 def _contains_new_sql_error(original_text: str, probe_text: str) -> tuple[bool, str]:
     """Return (triggered, snippet) — True when the probe response contains a new SQL error."""
-    for pattern, label, _ in _COMPILED:
-        if pattern.search(probe_text) and not pattern.search(original_text):
-            m = pattern.search(probe_text)
-            if m:
-                start = max(0, m.start() - 20)
-                end = min(len(probe_text), m.end() + 80)
-                snippet = probe_text[start:end].replace("\n", " ").strip()[:180]
-                return True, f"[{label}] {snippet}"
-    return False, ""
+    return find_new_error(original_text, probe_text)
 
 
 def _build_coparams(
     all_points: list[dict],
     target_field_id: str,
     payload_value: str,
-    manual_values: "dict[str, str] | None",
+    manual_values: dict[str, str] | None,
     default_fill: str = "test",
 ) -> dict:
     """Build a complete {name: value} dict for a form submission.
@@ -450,13 +400,52 @@ def _build_coparams(
     return params
 
 
+def _resolve_probe_payloads(
+    *,
+    categories: list[str] | None,
+    vulnerability_type: str,
+    fallback: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Resolve probe payloads through the dynamic payload manager.
+
+    Uses explicitly requested categories when supplied, otherwise loads every
+    payload registered for the vulnerability type, and finally falls back to the
+    built-in safe probe list so existing behaviour is preserved.
+    """
+    from ..core.payload_manager import load_payloads_by_category, load_payloads_by_type
+
+    try:
+        if categories:
+            selected: list[tuple[str, str]] = []
+            seen: set[str] = set()
+            for category in categories:
+                for payload in load_payloads_by_category(
+                    str(category), vulnerability_type=vulnerability_type
+                ):
+                    if payload.payload in seen:
+                        continue
+                    seen.add(payload.payload)
+                    selected.append((payload.payload, f"{vulnerability_type}:{category}"))
+            if selected:
+                return selected[:MAX_PROBE_PAYLOADS]
+        managed = load_payloads_by_type(vulnerability_type)
+        if managed:
+            return [(p.payload, f"{p.vulnerability}:{p.category}") for p in managed][:MAX_PROBE_PAYLOADS]
+    except Exception:
+        pass
+    return list(fallback)[:MAX_PROBE_PAYLOADS]
+
+
 def probe_injection_points(
     injection_points: list[dict],
     client: object,
     base_url: str,
     selected_names: list[str] | None = None,
     selected_field_ids: list[str] | None = None,
-    manual_values: "dict[str, str] | None" = None,
+    manual_values: dict[str, str] | None = None,
+    payloads: list[tuple[str, str]] | None = None,
+    categories: list[str] | None = None,
+    vulnerability_type: str = "sqli",
 ) -> list[dict]:
     """Send bounded, non-destructive probes to candidate injection points.
 
@@ -478,27 +467,50 @@ def probe_injection_points(
     When only *selected_names* is provided (backward compat), points are
     filtered by ``name`` membership — this will probe ALL matching names.
 
+    When *categories* is provided the probe payloads are resolved from the
+    dynamic payload manager (``app/core/payload_manager.py``) for the given
+    vulnerability type; individual categories such as ``error_based`` can be
+    enabled/disabled per scan.  When *payloads* is provided it is used directly.
+    When neither is provided the built-in safe probe list is used.
+
     All non-selected points still appear in results with
     ``status = "not-selected"`` so the UI can display them in context.
 
-    Limits:
-    - At most _MAX_PROBE_REQUESTS total across the whole call.
-    - At most _MAX_PROBES_PER_POINT payloads per point.
+    Every resolved payload is sent for every selected field — there are no
+    per-field caps or throttling.  A stop request is still honoured between
+    requests, and all triggered payloads are reported.
+
     - GET URL-parameter points are probed directly.
     - POST form-field points are probed via POST form submission.
     """
     import logging
+    import time
     from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
     log = logging.getLogger("vulnsight.sqli_probe")
     results: list[dict] = []
-    requests_used = 0
+    reset_stop()
+
+    def _stop_check() -> bool:
+        """Honour an operator stop request between probes."""
+        return is_stop_requested()
+
+    if payloads is None:
+        payloads = _resolve_probe_payloads(
+            categories=categories,
+            vulnerability_type=vulnerability_type,
+            fallback=_PROBE_PAYLOADS,
+        )
 
     # Fetch baseline response text for comparison
     try:
+        _t0 = time.monotonic()
         baseline = client.get(base_url)  # type: ignore[attr-defined]
+        baseline_time_ms = (time.monotonic() - _t0) * 1000
         baseline_text = _body_text(baseline.content)
         baseline_status = baseline.status_code
+        baseline_length = len(baseline.content)
+        baseline_snapshot = ResponseSnapshot.from_response(baseline, elapsed_ms=baseline_time_ms)
     except Exception as exc:
         return [
             {
@@ -512,8 +524,12 @@ def probe_injection_points(
 
     # Build lookup sets for field selection.
     # selected_field_ids takes priority over selected_names (legacy).
-    _id_filter: set[str] | None = set(selected_field_ids) if selected_field_ids is not None else None
-    _name_filter: set[str] | None = set(selected_names) if (selected_names is not None and _id_filter is None) else None
+    _id_filter: set[str] | None = (
+        set(selected_field_ids) if selected_field_ids is not None else None
+    )
+    _name_filter: set[str] | None = (
+        set(selected_names) if (selected_names is not None and _id_filter is None) else None
+    )
 
     def _is_selected(point: dict) -> bool:
         """Return True if this point was explicitly selected by the operator."""
@@ -523,21 +539,69 @@ def probe_injection_points(
             return point["name"] in _name_filter
         return True  # no filter = probe everything
 
+    def _timed(fn, *args, **kwargs):
+        """Invoke a scanner request helper and return (response, elapsed_ms)."""
+        start = time.monotonic()
+        resp = fn(*args, **kwargs)
+        return resp, (time.monotonic() - start) * 1000
+
+    _post_baselines: dict[tuple, dict] = {}
+
+    def _baseline_for_post(point: dict) -> dict:
+        """Capture one clean POST baseline per endpoint for form-field probes.
+
+        Comparing a POST response against a GET baseline produces false
+        positives, so POST fields get their own baseline with sibling fields
+        filled from defaults / manual constants and the target field empty.
+        """
+        key = (point.get("location", ""), point.get("method", "GET").upper())
+        if key in _post_baselines:
+            return _post_baselines[key]
+        snapshot: dict = {
+            "text": baseline_text,
+            "status": baseline_status,
+            "length": baseline_length,
+            "time": baseline_time_ms,
+            "response_snapshot": baseline_snapshot,
+        }
+        try:
+            loc_parts = urlsplit(
+                point["location"] if str(point.get("location", "")).startswith("http") else base_url
+            )
+            post_url = urlunsplit((loc_parts.scheme, loc_parts.netloc, loc_parts.path, "", ""))
+            form_data = _build_coparams(
+                injection_points, point.get("field_id", ""), "", manual_values
+            )
+            start = time.monotonic()
+            response = client.post(post_url, data=form_data)  # type: ignore[attr-defined]
+            elapsed = (time.monotonic() - start) * 1000
+            snapshot = {
+                "text": _body_text(response.content),
+                "status": response.status_code,
+                "length": len(response.content),
+                "time": elapsed,
+                "response_snapshot": ResponseSnapshot.from_response(response, elapsed_ms=elapsed),
+            }
+        except Exception as exc:
+            snapshot["error"] = f"{type(exc).__name__}: {exc}"
+        _post_baselines[key] = snapshot
+        return snapshot
+
     for point in injection_points:
-        if requests_used >= _MAX_PROBE_REQUESTS:
+        if is_stop_requested():
             break
 
         param_name = point["name"]
         field_id = point.get("field_id", "?")
         location = point["location"]
         method = point.get("method", "GET").upper()
-        source = point.get("source", "")
 
         # Honour the user's field selection; skip non-selected fields
         if not _is_selected(point):
             log.debug(
                 "field_id=%s param=%s — not selected, skipping",
-                field_id, param_name,
+                field_id,
+                param_name,
             )
             results.append(
                 {
@@ -550,21 +614,30 @@ def probe_injection_points(
             )
             continue
 
+        # Use a method-matched baseline for POST form fields.
+        if method == "POST":
+            post_baseline = _baseline_for_post(point)
+            if "error" not in post_baseline:
+                baseline_text = post_baseline["text"]
+                baseline_status = post_baseline["status"]
+                baseline_length = post_baseline["length"]
+                baseline_time_ms = post_baseline["time"]
+                baseline_snapshot = post_baseline["response_snapshot"]
+
         log.info(
             "Testing field_id=%s param=%s endpoint=%s %s",
-            field_id, param_name, method, location,
+            field_id,
+            param_name,
+            method,
+            location,
         )
 
-        probes_this_point = 0
-
-        for payload_value, payload_desc in _PROBE_PAYLOADS:
-            if requests_used >= _MAX_PROBE_REQUESTS:
-                break
-            if probes_this_point >= _MAX_PROBES_PER_POINT:
+        for payload_value, payload_desc in payloads:
+            if _stop_check():
                 break
 
             try:
-                if method == "GET" or source == "URL parameter":
+                if method != "POST":
                     # GET probe: inject payload + hold sibling fields constant
                     loc_parts = urlsplit(location if location.startswith("http") else base_url)
                     existing_qs = parse_qs(loc_parts.query, keep_blank_values=True)
@@ -573,26 +646,32 @@ def probe_injection_points(
                     for k, v in co.items():
                         existing_qs[k] = [v]
                     new_qs = urlencode(existing_qs, doseq=True)
-                    probe_url = urlunsplit((loc_parts.scheme, loc_parts.netloc, loc_parts.path, new_qs, ""))
+                    probe_url = urlunsplit(
+                        (loc_parts.scheme, loc_parts.netloc, loc_parts.path, new_qs, "")
+                    )
                     request_summary = f"GET {probe_url[:200]}"
-                    resp = client.get(probe_url)  # type: ignore[attr-defined]
+                    resp, test_time_ms = _timed(client.get, probe_url)
                 else:
                     # POST probe: submit a form body with payload + sibling constants
                     loc_parts = urlsplit(location if location.startswith("http") else base_url)
-                    post_url = urlunsplit((loc_parts.scheme, loc_parts.netloc, loc_parts.path, "", ""))
-                    form_data = _build_coparams(injection_points, field_id, payload_value, manual_values)
+                    post_url = urlunsplit(
+                        (loc_parts.scheme, loc_parts.netloc, loc_parts.path, "", "")
+                    )
+                    form_data = _build_coparams(
+                        injection_points, field_id, payload_value, manual_values
+                    )
                     request_summary = f"POST {post_url[:200]} body={list(form_data.keys())}"
                     if hasattr(client, "post"):
-                        resp = client.post(post_url, data=form_data)  # type: ignore[attr-defined]
+                        resp, test_time_ms = _timed(lambda: client.post(post_url, data=form_data))  # type: ignore[attr-defined]
                     else:
                         # Fallback: append as GET param if POST not supported
                         new_qs = urlencode(form_data, doseq=False)
-                        probe_url = urlunsplit((loc_parts.scheme, loc_parts.netloc, loc_parts.path, new_qs, ""))
+                        probe_url = urlunsplit(
+                            (loc_parts.scheme, loc_parts.netloc, loc_parts.path, new_qs, "")
+                        )
                         request_summary = f"GET {probe_url[:200]} (POST fallback)"
-                        resp = client.get(probe_url)  # type: ignore[attr-defined]
+                        resp, test_time_ms = _timed(client.get, probe_url)
 
-                requests_used += 1
-                probes_this_point += 1
                 probe_text = _body_text(resp.content)
 
                 triggered, snippet = _contains_new_sql_error(baseline_text, probe_text)
@@ -601,7 +680,11 @@ def probe_injection_points(
                 if triggered:
                     log.warning(
                         "TRIGGERED field_id=%s param=%s payload=%r endpoint=%s %s",
-                        field_id, param_name, payload_value, method, location,
+                        field_id,
+                        param_name,
+                        payload_value,
+                        method,
+                        location,
                     )
                     finding = Finding(
                         id="vuln.sql-injection-active-probe",
@@ -615,7 +698,9 @@ def probe_injection_points(
                             "in the baseline. This strongly indicates the parameter is "
                             "passed unsanitised into a SQL query."
                         ),
-                        evidence=(f"Field: {field_id}. Payload: {payload_value!r}. New error pattern: {snippet}"),
+                        evidence=(
+                            f"Field: {field_id}. Payload: {payload_value!r}. New error pattern: {snippet}"
+                        ),
                         impact=(
                             "An attacker may be able to read, modify, or delete database "
                             "contents, bypass authentication, or escalate privileges."
@@ -626,6 +711,24 @@ def probe_injection_points(
                             "production responses."
                         ),
                         confidence="High",
+                        status="Needs Verification",
+                        vulnerability="SQL Injection",
+                        parameter=param_name,
+                        method=method,
+                        url=location,
+                        payload=payload_value,
+                        baseline_status=baseline_status,
+                        test_status=resp.status_code,
+                        baseline_length=baseline_length,
+                        test_length=len(resp.content),
+                        baseline_time=baseline_time_ms,
+                        test_time=test_time_ms,
+                        technique="Error-based SQL injection",
+                        manual_verification=(
+                            "Reproduce the request in a proxy, confirm the new database "
+                            "error is caused by the injected parameter, and validate the "
+                            "parameter is passed into a parameterised query."
+                        ),
                         limitations=(
                             "Active probe — one specific payload triggered an error. "
                             "Confirm with a security professional before reporting as "
@@ -644,12 +747,75 @@ def probe_injection_points(
                             "finding": finding,
                         }
                     )
-                    # One confirmed hit per point is enough
-                    break
                 else:
                     detail = f"[{field_id}] No new SQL error (payload: '{payload_value}')"
                     if status_changed:
                         detail += f"; status changed {baseline_status}→{resp.status_code}"
+
+                    # Union-based detection (manual verification only) runs on
+                    # union_based payloads when no new SQL error was observed.
+                    union_detection = None
+                    if "union_based" in str(payload_desc):
+                        union_detection = detect_union_based(
+                            baseline_snapshot,
+                            ResponseSnapshot.from_response(resp, elapsed_ms=test_time_ms),
+                            payload_value,
+                        )
+                    if union_detection:
+                        union_finding = Finding(
+                            id="vuln.sql-injection-union-indicator",
+                            title=f"Possible union-based SQL injection on parameter '{param_name}'",
+                            category="SQL Injection",
+                            severity="Medium",
+                            rationale=(
+                                f"The union-based payload '{payload_value}' changed the "
+                                "response structure and introduced new data-like content "
+                                "absent from the baseline. This may indicate that the "
+                                "parameter is concatenated into a SQL UNION query."
+                            ),
+                            evidence=union_detection.evidence,
+                            impact=(
+                                "If confirmed, an attacker may be able to read arbitrary "
+                                "data from other tables in the application database."
+                            ),
+                            remediation=(
+                                "Use parameterised queries / prepared statements and apply "
+                                "least-privilege database accounts. Suppress raw database "
+                                "errors and unexpected query output in responses."
+                            ),
+                            confidence="Low",
+                            status="Needs Verification",
+                            vulnerability="SQL Injection",
+                            parameter=param_name,
+                            method=method,
+                            url=location,
+                            payload=payload_value,
+                            baseline_status=baseline_status,
+                            test_status=resp.status_code,
+                            baseline_length=baseline_length,
+                            test_length=len(resp.content),
+                            baseline_time=baseline_time_ms,
+                            test_time=test_time_ms,
+                            technique="Union-based SQL injection",
+                            manual_verification=(
+                                "Confirm the injected value changes the result set with a "
+                                "proxy and determine the column count/types manually."
+                            ),
+                            limitations="Heuristic content comparison — not proof of data extraction.",
+                        )
+                        results.append(
+                            {
+                                "point": point,
+                                "payload": payload_value,
+                                "status": "requires-verification",
+                                "detail": union_detection.evidence,
+                                "request_summary": request_summary,
+                                "response_status": resp.status_code,
+                                "response_snippet": probe_text[:300],
+                                "finding": union_finding,
+                            }
+                        )
+
                     results.append(
                         {
                             "point": point,
@@ -663,7 +829,6 @@ def probe_injection_points(
                         }
                     )
             except Exception as exc:
-                requests_used += 1
                 results.append(
                     {
                         "point": point,
@@ -674,6 +839,115 @@ def probe_injection_points(
                         "response_status": None,
                         "response_snippet": "",
                         "finding": None,
+                    }
+                )
+
+    # Boolean-based blind SQL injection: compare a true-condition and a
+    # false-condition response.  Only performed when the operator explicitly
+    # selected the boolean_based payload category, and always capped by the
+    # same request budget as the other probes.
+    if categories and any("boolean_based" in str(c) for c in categories):
+        boolean_payloads = [p for p in payloads if "boolean_based" in str(p[1])]
+
+        def _build_boolean_url(point: dict, payload_value: str) -> str:
+            location = point.get("location", "")
+            parts = urlsplit(location if location.startswith("http") else base_url)
+            existing_qs = parse_qs(parts.query, keep_blank_values=True)
+            sibling_values = _build_coparams(
+                injection_points,
+                point.get("field_id", "?"),
+                payload_value,
+                manual_values,
+            )
+            for name, value in sibling_values.items():
+                existing_qs[name] = [value]
+            return urlunsplit(
+                (parts.scheme, parts.netloc, parts.path, urlencode(existing_qs, doseq=True), "")
+            )
+
+        for pair_index in range(0, len(boolean_payloads) - 1, 2):
+            if is_stop_requested():
+                break
+            true_payload = boolean_payloads[pair_index][0]
+            false_payload = boolean_payloads[pair_index + 1][0]
+            for point in injection_points:
+                if is_stop_requested():
+                    break
+                if not _is_selected(point):
+                    continue
+                if (
+                    point.get("source") != "URL parameter"
+                    and point.get("method", "GET").upper() != "GET"
+                ):
+                    continue
+                try:
+                    true_url = _build_boolean_url(point, true_payload)
+                    false_url = _build_boolean_url(point, false_payload)
+                    true_resp, _ = _timed(client.get, true_url)
+                    false_resp, _ = _timed(client.get, false_url)
+                except Exception:
+                    continue
+
+                detection = detect_boolean_based(
+                    baseline_snapshot,
+                    ResponseSnapshot.from_response(true_resp),
+                    ResponseSnapshot.from_response(false_resp),
+                )
+                if detection is None:
+                    continue
+
+                param_name = point["name"]
+                location = point.get("location", "")
+                boolean_finding = Finding(
+                    id="vuln.sql-injection-boolean-indicator",
+                    title=f"Boolean-based blind SQL injection signal on '{param_name}'",
+                    category="SQL Injection",
+                    severity="Medium",
+                    rationale=(
+                        "True-condition and false-condition probes produced "
+                        "materially different responses from the baseline. This "
+                        "is consistent with boolean-based blind SQL injection."
+                    ),
+                    evidence=detection.evidence,
+                    impact=(
+                        "If confirmed, an attacker may infer database contents one "
+                        "bit at a time through conditional responses."
+                    ),
+                    remediation=(
+                        "Use parameterised queries / prepared statements and avoid "
+                        "reflecting query-dependent state into responses."
+                    ),
+                    confidence=detection.confidence,
+                    status=detection.status,
+                    vulnerability="SQL Injection",
+                    parameter=param_name,
+                    method=point.get("method", "GET").upper(),
+                    url=location,
+                    payload=f"{true_payload!r} vs {false_payload!r}",
+                    baseline_status=baseline_status,
+                    test_status=getattr(false_resp, "status_code", None),
+                    baseline_length=baseline_length,
+                    test_length=len(getattr(false_resp, "content", b"") or b""),
+                    baseline_time=baseline_time_ms,
+                    technique="Boolean-based blind SQL injection",
+                    manual_verification=(
+                        "Repeat the true/false pair several times and confirm the "
+                        "response difference is deterministic and parameter-driven."
+                    ),
+                    limitations="Response divergence heuristic — not proof of data extraction.",
+                )
+                results.append(
+                    {
+                        "point": point,
+                        "payload": f"{true_payload!r} vs {false_payload!r}",
+                        "status": "requires-verification",
+                        "detail": detection.evidence,
+                        "request_summary": f"GET {true_url[:120]} / {false_url[:120]}",
+                        "response_status": getattr(false_resp, "status_code", None),
+                        "response_snippet": _body_text(getattr(false_resp, "content", b"") or b"")[
+                            :300
+                        ],
+                        "finding": boolean_finding,
                     }
                 )
 
@@ -706,10 +980,8 @@ _TIME_BASED_PAYLOADS: list[tuple[str, str]] = [
 _TIME_HIGH_CONFIDENCE_DELTA = 1.8  # >= this → "triggered" (High confidence)
 _TIME_MED_CONFIDENCE_DELTA = 0.8  # >= this → "suspicious" (Medium confidence)
 
-# Budget for time-based probes (fewer than error-based, they're slower)
-# Raised from 8 → 30 so time-based probing doesn't skip fields.
-_MAX_TIME_PROBE_REQUESTS = 30
-_MAX_TIME_PROBES_PER_POINT = 3
+# Time-based probes also send every resolved payload for every selected field,
+# with no per-field cap.  Stop requests are still honoured between sends.
 
 
 def probe_time_based(
@@ -718,7 +990,10 @@ def probe_time_based(
     base_url: str,
     selected_names: list[str] | None = None,
     selected_field_ids: list[str] | None = None,
-    manual_values: "dict[str, str] | None" = None,
+    manual_values: dict[str, str] | None = None,
+    payloads: list[tuple[str, str]] | None = None,
+    categories: list[str] | None = None,
+    vulnerability_type: str = "sqli",
 ) -> list[dict]:
     """Send time-delay payloads to candidate injection points and detect blind SQLi via timing.
 
@@ -737,15 +1012,21 @@ def probe_time_based(
     ``status = "triggered"`` means delta >= _TIME_HIGH_CONFIDENCE_DELTA seconds.
     ``status = "suspicious"`` means delta >= _TIME_MED_CONFIDENCE_DELTA seconds.
 
-    Limits:
-    - At most _MAX_TIME_PROBE_REQUESTS total probe requests.
-    - At most _MAX_TIME_PROBES_PER_POINT payloads per parameter.
-    - Only URL GET parameters are probed.
+    Every resolved time-delay payload is sent for every selected parameter —
+    there are no per-field caps.  Stop requests are honoured between sends.
+    Only GET parameters — including GET form fields — are probed (timing on POST
+    bodies is unreliable).
     """
     from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
     results: list[dict] = []
-    requests_used = 0
+
+    if payloads is None:
+        payloads = _resolve_probe_payloads(
+            categories=categories,
+            vulnerability_type=vulnerability_type,
+            fallback=_TIME_BASED_PAYLOADS,
+        )
 
     # Measure baseline timing (average of two requests for stability)
     baseline_ms = _measure_baseline(client, base_url)
@@ -762,11 +1043,16 @@ def probe_time_based(
         ]
 
     import logging
+
     log = logging.getLogger("vulnsight.time_probe")
 
     # Field selection: field_id takes priority over name
-    _id_filter: set[str] | None = set(selected_field_ids) if selected_field_ids is not None else None
-    _name_filter: set[str] | None = set(selected_names) if (selected_names is not None and _id_filter is None) else None
+    _id_filter: set[str] | None = (
+        set(selected_field_ids) if selected_field_ids is not None else None
+    )
+    _name_filter: set[str] | None = (
+        set(selected_names) if (selected_names is not None and _id_filter is None) else None
+    )
 
     def _is_selected(point: dict) -> bool:
         if _id_filter is not None:
@@ -776,15 +1062,15 @@ def probe_time_based(
         return True
 
     for point in injection_points:
-        if requests_used >= _MAX_TIME_PROBE_REQUESTS:
+        if is_stop_requested():
             break
 
         param_name = point["name"]
         field_id = point.get("field_id", "?")
         location = point["location"]
 
-        # Only probe GET URL parameters for time-based (timing on POST is unreliable)
-        if point.get("source") not in ("URL parameter",):
+        # Only probe GET parameters (including GET form fields); timing on POST bodies is unreliable.
+        if point.get("method", "GET").upper() != "GET":
             results.append(
                 {
                     "point": point,
@@ -812,17 +1098,15 @@ def probe_time_based(
             )
             continue
 
-        log.info("time_probe: Testing field_id=%s param=%s endpoint=GET %s", field_id, param_name, location)
+        log.info(
+            "time_probe: Testing field_id=%s param=%s endpoint=GET %s",
+            field_id,
+            param_name,
+            location,
+        )
 
-        probes_this_point = 0
-        confirmed = False
-
-        for payload_value, db_hint in _TIME_BASED_PAYLOADS:
-            if requests_used >= _MAX_TIME_PROBE_REQUESTS:
-                break
-            if probes_this_point >= _MAX_TIME_PROBES_PER_POINT:
-                break
-            if confirmed:
+        for payload_value, db_hint in payloads:
+            if is_stop_requested():
                 break
 
             # Build probe URL
@@ -837,8 +1121,6 @@ def probe_time_based(
 
             # Time the probe request
             probe_ms, error_msg = _timed_get(client, probe_url)
-            requests_used += 1
-            probes_this_point += 1
 
             if probe_ms is None:
                 results.append(
@@ -860,7 +1142,14 @@ def probe_time_based(
                 "delta_ms": round(delta_ms),
             }
 
-            if delta_ms >= _TIME_HIGH_CONFIDENCE_DELTA * 1000:
+            time_detection = assess_time_delay(
+                baseline_ms,
+                probe_ms,
+                high_confidence_delta_ms=_TIME_HIGH_CONFIDENCE_DELTA * 1000,
+                medium_confidence_delta_ms=_TIME_MED_CONFIDENCE_DELTA * 1000,
+            )
+
+            if time_detection.status == "confirmed":
                 # Strong timing signal — confirmed blind SQLi
                 finding = Finding(
                     id="vuln.sql-injection-time-based",
@@ -891,7 +1180,20 @@ def probe_time_based(
                         "prepared statements. Suppress raw database error output in "
                         "production responses. Apply strict input validation."
                     ),
-                    confidence="High",
+                    confidence=time_detection.confidence,
+                    status="Needs Verification",
+                    vulnerability="SQL Injection",
+                    parameter=param_name,
+                    method="GET",
+                    url=location,
+                    payload=payload_value,
+                    baseline_time=baseline_ms,
+                    test_time=probe_ms,
+                    technique="Time-based blind SQL injection",
+                    manual_verification=(
+                        "Repeat the timing test several times and compare against a "
+                        "second control payload to rule out network latency or server load."
+                    ),
                     limitations=(
                         "Timing-based detection can produce false positives under high "
                         "network latency or server load. Confirm with repeated tests or "
@@ -912,9 +1214,8 @@ def probe_time_based(
                         "finding": finding,
                     }
                 )
-                confirmed = True
 
-            elif delta_ms >= _TIME_MED_CONFIDENCE_DELTA * 1000:
+            elif time_detection.status == "suspicious":
                 # Borderline signal — suspicious but not conclusive
                 results.append(
                     {

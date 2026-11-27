@@ -1,0 +1,5 @@
+# Union-based SQL injection probes — read-only data disclosure attempts
+' UNION SELECT NULL--
+' UNION SELECT NULL, NULL--
+' UNION SELECT version(), NULL--
+' UNION SELECT database(), NULL--

@@ -1,6 +1,8 @@
 """Local SQLite scan history."""
 
 import json
+from dataclasses import asdict, is_dataclass
+from enum import Enum
 from pathlib import Path
 
 from sqlalchemy import String, Text, create_engine
@@ -34,6 +36,17 @@ class ScanRecord(Base):
 Base.metadata.create_all(engine)
 
 
+def _json_default(value: object) -> object:
+    """Serialise dataclasses/enums that scanners may leave in a result."""
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (set, tuple)):
+        return list(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def save_scan(result: dict) -> None:
     """Insert or replace a scan result in local history."""
     with SessionLocal() as database:
@@ -42,7 +55,7 @@ def save_scan(result: dict) -> None:
                 scan_id=result["scan_id"],
                 timestamp_utc=result["timestamp_utc"],
                 hostname=result["hostname"],
-                result_json=json.dumps(result),
+                result_json=json.dumps(result, default=_json_default),
             )
         )
         database.commit()

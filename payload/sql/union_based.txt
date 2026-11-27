@@ -1,0 +1,4 @@
+# Curated baseline union-based SQL injection probes
+' UNION SELECT NULL--
+' UNION SELECT NULL, NULL--
+' UNION SELECT version(), NULL--
